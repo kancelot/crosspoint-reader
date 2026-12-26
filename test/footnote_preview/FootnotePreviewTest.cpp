@@ -122,3 +122,30 @@ TEST(FootnotePreview, TitleWhitespaceCollapsedAndSurrogateRejected) {
               "#fn1", out));
   EXPECT_EQ(out.title, "Tom & Jerry &#xD800;");
 }
+
+TEST(FootnotePreview, CommentInsideNoteDropped) {
+  // Fake closing tag inside the comment must not end capture, and a
+  // comment larger than the preview limit must not count toward it.
+  const std::string chapter = "<aside epub:type=\"footnote\" id=\"fn1\"><p>before</p><!-- </aside>" +
+                              std::string(20000, 'c') + "--><p>after</p></aside>";
+  FootnotePreview out;
+  ASSERT_TRUE(extract(chapter, "#fn1", out, 1024));
+  EXPECT_NE(out.html.find("before"), std::string::npos);
+  EXPECT_NE(out.html.find("after"), std::string::npos);
+  EXPECT_EQ(out.html.find("<!--"), std::string::npos);
+  EXPECT_EQ(out.html.find("ccc"), std::string::npos);
+  // Tiny chunks so <!-- and --> split across writes.
+  ASSERT_TRUE(extract(chapter, "#fn1", out, 3));
+  EXPECT_NE(out.html.find("after"), std::string::npos);
+  EXPECT_EQ(out.html.find("ccc"), std::string::npos);
+}
+
+TEST(FootnotePreview, OversizeOpeningTagFallsBack) {
+  // Opening tag over MAX_TAG_BYTES is skipped whole; the id inside it is
+  // missed and extraction falls back to the normal jump.
+  const std::string chapter = "<aside epub:type=\"footnote\" data-pad=\"" + std::string(5000, 'p') +
+                              "\" id=\"fn1\"><p>body</p></aside>";
+  FootnotePreview out;
+  EXPECT_FALSE(extract(chapter, "#fn1", out, 1024));
+  EXPECT_FALSE(extract(chapter, "#fn1", out, 7));
+}

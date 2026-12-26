@@ -6,7 +6,6 @@
 
 #include <cctype>
 #include <cstdint>
-#include <cstring>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -220,6 +219,12 @@ class PreviewSink final : public Print {
       }
       return false;
     }
+    if (tagEnd > MAX_TAG_BYTES) {
+      // Oversize tag completed within one chunk: skip it whole, same as
+      // the streaming skip, so the bound does not depend on chunk size.
+      consume(tagEnd + 1);
+      return true;
+    }
     Tag tag;
     const bool parsed = parseTag(buf, tagEnd, tag);
     if (parsed && !tag.closing) {
@@ -273,7 +278,19 @@ class PreviewSink final : public Print {
   }
 
   // One step while capturing inner HTML, balancing nested <aside>.
+  // Comments are dropped, not captured, so they do not count toward the
+  // preview limit however long they are.
   bool captureStep() {
+    if (inComment) {
+      const size_t end = buf.find("-->");
+      if (end == std::string::npos) {
+        if (buf.size() > 2) consume(buf.size() - 2);
+        return false;
+      }
+      consume(end + 3);
+      inComment = false;
+      return true;
+    }
     const size_t lt = buf.find('<');
     if (lt == std::string::npos) {
       // Keep a tail: a '<' cannot hide in plain text, so all is inner text.
@@ -287,13 +304,8 @@ class PreviewSink final : public Print {
       return true;
     }
     if (buf.rfind("<!--", 0) == 0) {
-      const size_t end = buf.find("-->", 4);
-      if (end == std::string::npos) {
-        if (buf.size() > MAX_PREVIEW_BYTES - inner.size()) outcome = Outcome::TooLarge;
-        return false;
-      }
-      if (!appendInner(std::string_view(buf).substr(0, end + 3))) return true;
-      consume(end + 3);
+      inComment = true;
+      consume(4);
       return true;
     }
     if (buf.size() < 4 && std::string_view("<!--").substr(0, buf.size()) == std::string_view(buf)) return false;
