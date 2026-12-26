@@ -33,6 +33,7 @@
 #include "ClippingStore.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
+#include "DictionaryDefinitionActivity.h"
 #include "DictionaryWordSelectActivity.h"
 #include "EpubReaderBookmarksActivity.h"
 #include "EpubReaderChapterSelectionActivity.h"
@@ -64,6 +65,7 @@
 #include "sync/SyncEngine.h"
 #include "util/BookmarkUtil.h"
 #include "util/ButtonNavigator.h"
+#include "util/FootnotePreview.h"
 #include "util/ScreenshotUtil.h"
 
 namespace {
@@ -719,10 +721,24 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
   });
 }
 
+void EpubReaderActivity::openFootnoteOrJump(const std::string& href) {
+  FootnotePreview preview;
+  if (epub && extractFootnotePreview(*epub, href, currentSpineIndex, preview)) {
+    auto card = makeUniqueNoThrow<DictionaryDefinitionActivity>(renderer, mappedInput, std::move(preview.title),
+                                                                std::move(preview.html), true);
+    if (card) {
+      startActivityForResult(std::move(card), [this](const ActivityResult&) { requestUpdate(); });
+      return;
+    }
+    LOG_ERR("ERA", "OOM: footnote card");
+  }
+  navigateToHref(href, true);
+}
+
 void EpubReaderActivity::openFootnoteSelect(const bool reopenMenuOnCancel) {
   if (!section || currentPageFootnotes.empty()) return;
   if (currentPageFootnotes.size() == 1) {
-    navigateToHref(currentPageFootnotes[0].href, true);
+    openFootnoteOrJump(currentPageFootnotes[0].href);
     return;
   }
 
@@ -750,7 +766,7 @@ void EpubReaderActivity::openFootnoteSelect(const bool reopenMenuOnCancel) {
       return;
     }
     const auto& footnoteResult = std::get<FootnoteResult>(result.data);
-    navigateToHref(footnoteResult.href, true);
+    openFootnoteOrJump(footnoteResult.href);
     requestUpdate();
   });
 }
@@ -1030,7 +1046,7 @@ void EpubReaderActivity::loop() {
       const auto* link = EpubReaderUtils::linkAtPoint(currentPageLinks, touchX, touchY, currentPageLinkMarginLeft,
                                                       currentPageLinkMarginTop);
       if (link) {
-        navigateToHref(link->href, true);
+        openFootnoteOrJump(link->href);
         haptic_feedback::touchAction();
         return;
       }
