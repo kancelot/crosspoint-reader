@@ -725,9 +725,15 @@ void EpubReaderActivity::openFootnoteOrJump(const std::string& href) {
   FootnotePreview preview;
   if (epub && extractFootnotePreview(*epub, href, currentSpineIndex, preview)) {
     auto card = makeUniqueNoThrow<DictionaryDefinitionActivity>(renderer, mappedInput, std::move(preview.title),
-                                                                std::move(preview.html), true);
+                                                                std::move(preview.html), true, href);
     if (card) {
-      startActivityForResult(std::move(card), [this](const ActivityResult&) { requestUpdate(); });
+      startActivityForResult(std::move(card), [this](const ActivityResult& result) {
+        if (const auto* footnote = std::get_if<FootnoteResult>(&result.data)) {
+          navigateToHref(footnote->href, true);
+        } else {
+          requestUpdate();
+        }
+      });
       return;
     }
     LOG_ERR("ERA", "OOM: footnote card");

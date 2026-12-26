@@ -173,7 +173,8 @@ DictionaryDefinitionActivity::BodyArea DictionaryDefinitionActivity::bodyArea() 
   const int x = contentLeft + metrics.contentSidePadding;
   const int y = std::max(top, isInverted ? metrics.buttonHintsHeight : 0) + metrics.topPadding + metrics.headerHeight +
                 metrics.verticalSpacing;
-  const int bottomArea = std::max(bottom, metrics.buttonHintsHeight) + metrics.verticalSpacing;
+  const int bottomArea = std::max(bottom, metrics.buttonHintsHeight) + metrics.verticalSpacing +
+                         (footnoteHref ? metrics.buttonHintsHeight + metrics.verticalSpacing : 0);
   return {x, y, renderer.getScreenWidth() - contentLeft - contentRight - 2 * metrics.contentSidePadding,
           renderer.getScreenHeight() - y - bottomArea};
 }
@@ -589,6 +590,20 @@ void DictionaryDefinitionActivity::startSelection(const int x, const int y) {
   });
 }
 
+Rect DictionaryDefinitionActivity::footnoteButtonRect() const {
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const BodyArea body = bodyArea();
+  const int height = metrics.buttonHintsHeight;
+  return Rect(body.x, body.y + body.height + metrics.verticalSpacing, body.width, height);
+}
+
+void DictionaryDefinitionActivity::openFootnote() {
+  if (!footnoteHref || footnoteResultSent) return;
+  footnoteResultSent = true;
+  setResult(ActivityResult{FootnoteResult{*footnoteHref}});
+  finish();
+}
+
 void DictionaryDefinitionActivity::loop() {
   if (initialLayoutFailed) {
     if (millis() - messageTime >= MESSAGE_DURATION_MS) finish();
@@ -629,6 +644,21 @@ void DictionaryDefinitionActivity::loop() {
   if (lookup && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
     startSelection();
     return;
+  }
+  if (footnoteHref && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    openFootnote();
+    return;
+  }
+  if (footnoteHref) {
+    int tx = 0;
+    int ty = 0;
+    if (mappedInput.wasScreenTapped(tx, ty)) {
+      const Rect button = footnoteButtonRect();
+      if (tx >= button.x && tx < button.x + button.width && ty >= button.y && ty < button.y + button.height) {
+        openFootnote();
+        return;
+      }
+    }
   }
 
   // Page navigation must keep polling input while the render task refreshes the display.
@@ -732,8 +762,16 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   scope.endScanAndPrewarm();
   drawBody(fontId, body.x, body.y, currentPage);
 
-  const auto labels = mappedInput.mapLabels(tr(STR_BACK), lookup ? tr(STR_LOOKUP) : "", (currentPage > 0 ? "<" : ""),
-                                            (currentPage + 1 < totalPages ? ">" : ""));
+  if (footnoteHref) {
+    const Rect button = footnoteButtonRect();
+    renderer.drawRect(button.x, button.y, button.width, button.height, true);
+    const char* label = tr(STR_GO_TO_PASSAGE);
+    const int textWidth = renderer.getTextWidth(fontId, label);
+    renderer.drawText(fontId, button.x + (button.width - textWidth) / 2,
+                      button.y + (button.height - renderer.getLineHeight(fontId)) / 2, label, true);
+  }
+  const auto labels = mappedInput.mapLabels(tr(STR_BACK), lookup ? tr(STR_LOOKUP) : (footnoteHref ? tr(STR_OPEN) : ""),
+                                            (currentPage > 0 ? "<" : ""), (currentPage + 1 < totalPages ? ">" : ""));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   if (messageVisible) {
     GUI.drawPopup(renderer, I18N.get(message));

@@ -6,11 +6,13 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "ClipSelectionActivity.h"
 #include "activities/Activity.h"
+#include "components/UITheme.h"
 #include "util/ButtonNavigator.h"
 #include "util/Dictionary.h"
 
@@ -21,10 +23,12 @@
 class DictionaryDefinitionActivity final : public Activity {
  public:
   explicit DictionaryDefinitionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string headword,
-                                        std::string definition, bool htmlDefinition = false)
+                                        std::string definition, bool htmlDefinition = false,
+                                        std::optional<std::string> footnoteHref = std::nullopt)
       : Activity("DictionaryDefinition", renderer, mappedInput),
         content{.headword = std::move(headword), .text = std::move(definition)},
-        htmlDefinition(htmlDefinition) {}
+        htmlDefinition(htmlDefinition),
+        footnoteHref(std::move(footnoteHref)) {}
 
   bool enableLookup(Dictionary& dictionary, std::string&& query);
 
@@ -103,9 +107,15 @@ class DictionaryDefinitionActivity final : public Activity {
   void navigateDefinition(bool back);
   bool restoreCurrentDefinition(bool styled);
   void showMessage(StrId message);
+  // Footer "Go to Passage" button rect, valid when footnoteHref is set.
+  Rect footnoteButtonRect() const;
+  void openFootnote();
 
   Definition content;
   const bool htmlDefinition;
+  // When set, the card is a footnote preview and offers open-in-book.
+  const std::optional<std::string> footnoteHref;
+  bool footnoteResultSent = false;
   std::unique_ptr<LookupState> lookup;
   StrId message = StrId::STR_DICT_NOT_FOUND;
   unsigned long messageTime = 0;

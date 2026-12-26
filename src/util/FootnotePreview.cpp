@@ -1,11 +1,19 @@
 #include "FootnotePreview.h"
 
 #include <Epub.h>
+#include <Logging.h>
 #include <Print.h>
 
 #include <cctype>
+#include <cstdint>
 #include <cstring>
+#include <string>
 #include <string_view>
+#include <utility>
+
+#if defined(ESP_PLATFORM) && !defined(SIMULATOR)
+#include <Arduino.h>
+#endif
 
 namespace {
 
@@ -13,7 +21,12 @@ namespace {
 constexpr size_t MAX_PREVIEW_BYTES = 16 * 1024;
 // A single tag kept while searching for the anchor. Longer tags are skipped
 // (bounded memory); a footnote opening tag is far below this.
-constexpr size_t MAX_TAG_BYTES = 16 * 1024;
+constexpr size_t MAX_TAG_BYTES = 4 * 1024;
+// Heap guard: with -fno-exceptions an allocation failure aborts instead of
+// falling back, so refuse extraction when the heap is critically low.
+// Peak use is ~16 KiB inner + one tag buffer plus card layout headroom.
+constexpr size_t MIN_MAX_ALLOC_HEAP = 48 * 1024;
+constexpr size_t MIN_FREE_HEAP = 64 * 1024;
 
 bool isSpace(char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; }
 char lower(char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
@@ -117,14 +130,14 @@ size_t findTagEnd(std::string_view html) {
   return std::string_view::npos;
 }
 
-enum class Outcome { Searching, Capturing, Found, NotFootnote, TooLarge, NotFound };
+enum class Outcome { Searching, Capturing, Found, NotFootnote, TooLarge };
 
 // Streaming extractor. Searching keeps only an incomplete tag/comment tail
 // (<= MAX_TAG_BYTES); capturing keeps the inner HTML (<= MAX_PREVIEW_BYTES)
 // plus one incomplete tag. Stops the stream as soon as the outcome is known.
 class PreviewSink final : public Print {
  public:
-  explicit PreviewSink(std::string anchor) : anchor(std::move(anchor)) {}
+  explicit PreviewSink(std::string anchor) : anchor(std::move(anchor)) { inner.reserve(4096); }
 
   size_t write(const uint8_t* buffer, size_t size) override {
     if (terminal()) return 0;
@@ -306,14 +319,96 @@ class PreviewSink final : public Print {
   char skipQuote = 0;
 };
 
-// Plain text of the first heading in the captured inner HTML.
-std::string headingText(std::string_view html) {
+
+// Decodes the common named entities and numeric character references;
+// anything unrecognised is left as-is.
+std::string decodeEntities(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (size_t i = 0; i < text.size();) {
+    if (text[i] != '&') { out += text[i++]; continue; }
+    const size_t semi = text.find(';', i);
+    if (semi == std::string_view::npos || semi - i > 10) { out += text[i++]; continue; }
+    const std::string_view ent = text.substr(i + 1, semi - i - 1);
+    uint32_t cp = 0;
+    bool ok = true;
+    if (ent == "amp") cp = '&';
+    else if (ent == "lt") cp = '<';
+    else if (ent == "gt") cp = '>';
+    else if (ent == "quot") cp = '"';
+    else if (ent == "apos") cp = '\'';
+    else if (ent.size() > 1 && ent[0] == '#') {
+      const bool hex = ent.size() > 2 && (ent[1] == 'x' || ent[1] == 'X');
+      const std::string_view digits = ent.substr(hex ? 2 : 1);
+      if (digits.empty()) ok = false;
+      for (const char c : digits) {
+        const int v = (c >= '0' && c <= '9') ? c - '0'
+                      : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+                      : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+        if (v < 0 || (!hex && v > 9)) { ok = false; break; }
+        cp = cp * (hex ? 16 : 10) + static_cast<uint32_t>(v);
+        if (cp > 0x10FFFF) { ok = false; break; }
+      }
+    } else ok = false;
+    if (!ok || cp == 0) { out += text[i++]; continue; }
+    if (cp < 0x80) out += static_cast<char>(cp);
+    else if (cp < 0x800) {
+      out += static_cast<char>(0xC0 | (cp >> 6));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+      out += static_cast<char>(0xE0 | (cp >> 12));
+      out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+      out += static_cast<char>(0xF0 | (cp >> 18));
+      out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+      out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+    i = semi + 1;
+  }
+  return out;
+}
+
+std::string trim(std::string_view text) {
+  while (!text.empty() && isSpace(text.front())) text.remove_prefix(1);
+  while (!text.empty() && isSpace(text.back())) text.remove_suffix(1);
+  return std::string(text);
+}
+
+// URL-decodes a href fragment; literal '+' stays '+', malformed % escapes
+// are left as-is.
+std::string urlDecodeFragment(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  const auto hexVal = [](char c) {
+    return (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+           : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+  };
+  for (size_t i = 0; i < text.size(); i++) {
+    if (text[i] == '%' && i + 2 < text.size()) {
+      const int hi = hexVal(text[i + 1]);
+      const int lo = hexVal(text[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out += static_cast<char>(hi * 16 + lo);
+        i += 2;
+        continue;
+      }
+    }
+    out += text[i];
+  }
+  return out;
+}
+
+// Plain text of the first heading in the captured inner HTML; the heading
+// element is cut from `html` so the card title is not shown twice.
+std::string headingText(std::string& html) {
   size_t pos = 0;
-  while ((pos = html.find('<', pos)) != std::string_view::npos) {
-    const size_t tagEnd = findTagEnd(html.substr(pos));
+  while ((pos = html.find('<', pos)) != std::string::npos) {
+    const size_t tagEnd = findTagEnd(std::string_view(html).substr(pos));
     if (tagEnd == std::string_view::npos) break;
     Tag tag;
-    if (parseTag(html.substr(pos), tagEnd, tag) && !tag.closing && tag.name.size() == 2 && lower(tag.name[0]) == 'h' &&
+    if (parseTag(std::string_view(html).substr(pos), tagEnd, tag) && !tag.closing && tag.name.size() == 2 && lower(tag.name[0]) == 'h' &&
         tag.name[1] >= '1' && tag.name[1] <= '4') {
       const size_t innerStart = pos + tagEnd + 1;
       size_t scan = innerStart;
@@ -321,19 +416,23 @@ std::string headingText(std::string_view html) {
       while (scan < html.size()) {
         const size_t lt = html.find('<', scan);
         if (lt == std::string_view::npos) break;
-        const size_t end = findTagEnd(html.substr(lt));
+        const size_t end = findTagEnd(std::string_view(html).substr(lt));
         if (end == std::string_view::npos) break;
         Tag inner;
-        if (parseTag(html.substr(lt), end, inner) && iequals(inner.name, tag.name)) {
+        if (parseTag(std::string_view(html).substr(lt), end, inner) && iequals(inner.name, tag.name)) {
           if (inner.closing && --depth == 0) {
             std::string text;
             bool inTag = false;
-            for (const char c : html.substr(innerStart, lt - innerStart)) {
+            for (const char c : std::string_view(html).substr(innerStart, lt - innerStart)) {
               if (c == '<') inTag = true;
               else if (c == '>') inTag = false;
               else if (!inTag) text += c;
             }
-            if (!text.empty()) return text;
+            text = trim(decodeEntities(text));
+            if (!text.empty()) {
+              html.erase(pos, lt + end + 1 - pos);
+              return text;
+            }
             break;
           }
           if (!inner.closing && !inner.selfClosing) depth++;
@@ -352,7 +451,14 @@ bool extractFootnotePreview(const Epub& epub, const std::string& href, const int
                             FootnotePreview& out) {
   const size_t hashPos = href.find('#');
   if (hashPos == std::string::npos || hashPos + 1 >= href.size()) return false;
-  const std::string anchor = href.substr(hashPos + 1);
+#if defined(ESP_PLATFORM) && !defined(SIMULATOR)
+  if (ESP.getMaxAllocHeap() < MIN_MAX_ALLOC_HEAP || ESP.getFreeHeap() < MIN_FREE_HEAP) {
+    LOG_DBG("FNPR", "Heap too low for footnote preview (free %u, max block %u), falling back to jump",
+            static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getMaxAllocHeap()));
+    return false;
+  }
+#endif
+  const std::string anchor = urlDecodeFragment(std::string_view(href).substr(hashPos + 1));
 
   const bool sameFile = !href.empty() && href[0] == '#';
   const int spineIndex = sameFile ? currentSpineIndex : epub.resolveHrefToSpineIndex(href);
@@ -365,8 +471,12 @@ bool extractFootnotePreview(const Epub& epub, const std::string& href, const int
   // A terminal outcome means we stopped the stream on purpose; only a
   // non-terminal outcome at EOF distinguishes IO error from not-found,
   // and both fall back to the normal jump.
-  if (sink.outcome != Outcome::Found) return false;
-  (void)streamOk;
+  if (sink.outcome != Outcome::Found) {
+    LOG_DBG("FNPR", "Footnote preview fallback: outcome %d, stream ok %d", static_cast<int>(sink.outcome),
+            streamOk ? 1 : 0);
+    (void)streamOk;
+    return false;
+  }
   if (sink.inner.empty()) return false;
 
   out.title = headingText(sink.inner);
