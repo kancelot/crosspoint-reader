@@ -5,144 +5,343 @@
 
 #include <cctype>
 #include <cstring>
+#include <string_view>
 
 namespace {
 
-// DictionaryDefinitionActivity styled-HTML limit.
+// DictionaryDefinitionActivity styled-HTML limit; counts inner HTML only.
 constexpr size_t MAX_PREVIEW_BYTES = 16 * 1024;
-// While searching for the anchor, keep only a tail of the streamed chapter so
-// a large target file never has to fit in RAM.
-constexpr size_t SEARCH_TAIL_BYTES = 64 * 1024;
+// A single tag kept while searching for the anchor. Longer tags are skipped
+// (bounded memory); a footnote opening tag is far below this.
+constexpr size_t MAX_TAG_BYTES = 16 * 1024;
 
-// Streams the target chapter, trimming the prefix until the anchor is found,
-// then keeps everything from the anchor's tag onward (capped).
-class PreviewSink final : public Print {
- public:
-  explicit PreviewSink(std::string anchor) : anchor(std::move(anchor)) {}
+bool isSpace(char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; }
+char lower(char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
 
-  size_t write(const uint8_t* buffer, size_t size) override {
-    if (done) return 0;
-    data.append(reinterpret_cast<const char*>(buffer), size);
-    if (!located) locate();
-    if (located && data.size() > MAX_PREVIEW_BYTES + SEARCH_TAIL_BYTES) {
-      oversize = true;
-      done = true;
-      return 0;
-    }
-    if (!located && data.size() > SEARCH_TAIL_BYTES * 2) {
-      data.erase(0, data.size() - SEARCH_TAIL_BYTES);
-    }
-    return size;
+bool iequals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++) {
+    if (lower(a[i]) != lower(b[i])) return false;
   }
-  size_t write(uint8_t c) override { return write(&c, 1); }
-
-  std::string data;
-  bool located = false;
-  bool oversize = false;
-
- private:
-  void locate() {
-    // Match id="anchor" or id='anchor' inside a tag.
-    for (const char quote : {'"', '\''}) {
-      const std::string needle = "id=" + std::string(1, quote) + anchor + quote;
-      const size_t pos = data.find(needle);
-      if (pos == std::string::npos) continue;
-      const size_t tagStart = data.rfind('<', pos);
-      if (tagStart == std::string::npos) continue;
-      data.erase(0, tagStart);
-      located = true;
-      return;
-    }
-  }
-
-  std::string anchor;
-  bool done = false;
-};
-
-bool startsWithTag(const std::string& html, const char* tag) {
-  const size_t len = std::strlen(tag);
-  if (html.size() < len + 1 || html[0] != '<') return false;
-  for (size_t i = 0; i < len; i++) {
-    if (std::tolower(static_cast<unsigned char>(html[1 + i])) != tag[i]) return false;
-  }
-  const char next = html[1 + len];
-  return next == '>' || next == '/' || std::isspace(static_cast<unsigned char>(next));
+  return true;
 }
 
-// Attribute value from the first tag in html, empty when absent.
-std::string attributeValue(const std::string& html, const char* name) {
-  const size_t tagEnd = html.find('>');
-  if (tagEnd == std::string::npos) return {};
-  const std::string tag = html.substr(0, tagEnd);
-  const std::string needle = std::string(name) + "=";
-  size_t pos = tag.find(needle);
-  if (pos == std::string::npos) return {};
-  pos += needle.size();
-  if (pos >= tag.size() || (tag[pos] != '"' && tag[pos] != '\'')) return {};
-  const char quote = tag[pos++];
-  const size_t end = tag.find(quote, pos);
-  if (end == std::string::npos) return {};
-  return tag.substr(pos, end - pos);
-}
-
-bool containsWord(const std::string& value, const char* word) {
+bool containsWord(std::string_view value, std::string_view word) {
   size_t pos = 0;
-  while ((pos = value.find(word, pos)) != std::string::npos) {
-    const size_t end = pos + std::strlen(word);
-    const bool leftOk = pos == 0 || std::isspace(static_cast<unsigned char>(value[pos - 1]));
-    const bool rightOk = end >= value.size() || std::isspace(static_cast<unsigned char>(value[end]));
-    if (leftOk && rightOk) return true;
+  while (pos < value.size()) {
+    while (pos < value.size() && isSpace(value[pos])) pos++;
+    size_t end = pos;
+    while (end < value.size() && !isSpace(value[end])) end++;
+    if (iequals(value.substr(pos, end - pos), word)) return true;
     pos = end;
   }
   return false;
 }
 
-// Inner HTML of the first element, balancing nested elements of the same tag.
-bool captureInnerHtml(const std::string& html, const char* tag, std::string& inner) {
-  const size_t openEnd = html.find('>');
-  if (openEnd == std::string::npos) return false;
-  if (openEnd > 0 && html[openEnd - 1] == '/') return false;  // self-closing
-  const std::string openNeedle = std::string("<") + tag;
-  const std::string closeNeedle = std::string("</") + tag;
-  int depth = 1;
-  size_t pos = openEnd + 1;
-  while (pos < html.size()) {
-    const size_t nextOpen = html.find(openNeedle, pos);
-    const size_t nextClose = html.find(closeNeedle, pos);
-    if (nextClose == std::string::npos) return false;
-    if (nextOpen != std::string::npos && nextOpen < nextClose &&
-        startsWithTag(html.substr(nextOpen), tag)) {
-      const size_t nestedEnd = html.find('>', nextOpen);
-      if (nestedEnd == std::string::npos) return false;
-      if (html[nestedEnd - 1] != '/') depth++;
-      pos = nestedEnd + 1;
-      continue;
+// One complete tag "<...>" (without the angle brackets in `body`).
+struct Tag {
+  bool closing = false;
+  bool selfClosing = false;
+  std::string_view name;
+  std::string_view body;  // attributes part, after the name
+};
+
+// Parses a complete tag spanning html[0..tagEnd] where html[tagEnd] == '>'.
+// Returns false for declarations, processing instructions and empty tags.
+bool parseTag(std::string_view html, size_t tagEnd, Tag& tag) {
+  size_t pos = 1;
+  tag.closing = pos < tagEnd && html[pos] == '/';
+  if (tag.closing) pos++;
+  if (pos >= tagEnd || !(std::isalpha(static_cast<unsigned char>(html[pos])) || html[pos] == '_')) return false;
+  const size_t nameStart = pos;
+  while (pos < tagEnd && !isSpace(html[pos]) && html[pos] != '/' && html[pos] != '>') pos++;
+  tag.name = html.substr(nameStart, pos - nameStart);
+  tag.body = html.substr(pos, tagEnd - pos);
+  size_t tail = tagEnd;
+  while (tail > pos && isSpace(html[tail - 1])) tail--;
+  tag.selfClosing = !tag.closing && tail > pos && html[tail - 1] == '/';
+  return true;
+}
+
+// Exact attribute lookup: name must match a whole attribute name (so
+// data-id does not match id), spaces around '=' are allowed, value may be
+// single-quoted, double-quoted or unquoted.
+bool attributeValue(const Tag& tag, std::string_view name, std::string_view& value) {
+  const std::string_view body = tag.body;
+  size_t pos = 0;
+  while (pos < body.size()) {
+    while (pos < body.size() && (isSpace(body[pos]) || body[pos] == '/')) pos++;
+    if (pos >= body.size()) break;
+    const size_t nameStart = pos;
+    while (pos < body.size() && !isSpace(body[pos]) && body[pos] != '=' && body[pos] != '/') pos++;
+    const std::string_view attrName = body.substr(nameStart, pos - nameStart);
+    while (pos < body.size() && isSpace(body[pos])) pos++;
+    std::string_view attrValue;
+    if (pos < body.size() && body[pos] == '=') {
+      pos++;
+      while (pos < body.size() && isSpace(body[pos])) pos++;
+      if (pos < body.size() && (body[pos] == '"' || body[pos] == '\'')) {
+        const char quote = body[pos++];
+        const size_t end = body.find(quote, pos);
+        if (end == std::string_view::npos) return false;
+        attrValue = body.substr(pos, end - pos);
+        pos = end + 1;
+      } else {
+        const size_t start = pos;
+        while (pos < body.size() && !isSpace(body[pos]) && body[pos] != '/') pos++;
+        attrValue = body.substr(start, pos - start);
+      }
     }
-    depth--;
-    if (depth == 0) {
-      inner = html.substr(openEnd + 1, nextClose - openEnd - 1);
+    if (iequals(attrName, name)) {
+      value = attrValue;
       return true;
     }
-    pos = nextClose + closeNeedle.size();
   }
   return false;
 }
 
-// Plain text of the first heading, used as the card title.
-std::string headingText(const std::string& html) {
-  for (const char* tag : {"h1", "h2", "h3", "h4"}) {
-    const size_t pos = html.find(std::string("<") + tag);
-    if (pos == std::string::npos || !startsWithTag(html.substr(pos), tag)) continue;
-    std::string inner;
-    if (!captureInnerHtml(html.substr(pos), tag, inner)) continue;
-    std::string text;
-    bool inTag = false;
-    for (const char c : inner) {
-      if (c == '<') inTag = true;
-      else if (c == '>') inTag = false;
-      else if (!inTag) text += c;
+// End index of the tag starting at html[0] == '<', respecting quoted
+// attribute values. npos when the tag is incomplete in this buffer.
+size_t findTagEnd(std::string_view html) {
+  char quote = 0;
+  for (size_t i = 1; i < html.size(); i++) {
+    const char c = html[i];
+    if (quote != 0) {
+      if (c == quote) quote = 0;
+    } else if (c == '"' || c == '\'') {
+      quote = c;
+    } else if (c == '>') {
+      return i;
     }
-    if (!text.empty()) return text;
+  }
+  return std::string_view::npos;
+}
+
+enum class Outcome { Searching, Capturing, Found, NotFootnote, TooLarge, NotFound };
+
+// Streaming extractor. Searching keeps only an incomplete tag/comment tail
+// (<= MAX_TAG_BYTES); capturing keeps the inner HTML (<= MAX_PREVIEW_BYTES)
+// plus one incomplete tag. Stops the stream as soon as the outcome is known.
+class PreviewSink final : public Print {
+ public:
+  explicit PreviewSink(std::string anchor) : anchor(std::move(anchor)) {}
+
+  size_t write(const uint8_t* buffer, size_t size) override {
+    if (terminal()) return 0;
+    buf.append(reinterpret_cast<const char*>(buffer), size);
+    process();
+    return terminal() ? 0 : size;
+  }
+  size_t write(uint8_t c) override { return write(&c, 1); }
+
+  Outcome outcome = Outcome::Searching;
+  std::string inner;
+
+ private:
+  bool terminal() const {
+    return outcome == Outcome::Found || outcome == Outcome::NotFootnote || outcome == Outcome::TooLarge;
+  }
+
+  // Drops the first n bytes, releasing capacity when the remainder is small.
+  void consume(size_t n) {
+    if (n == 0) return;
+    if (n >= buf.size()) {
+      buf.clear();
+    } else if (buf.size() - n <= 1024 && buf.capacity() > MAX_TAG_BYTES) {
+      buf = std::string(std::string_view(buf).substr(n));
+    } else {
+      buf.erase(0, n);
+    }
+    if (buf.capacity() > MAX_TAG_BYTES + MAX_PREVIEW_BYTES && buf.size() <= 1024) buf.shrink_to_fit();
+  }
+
+  void process() {
+    while (!terminal()) {
+      const size_t before = buf.size();
+      const Outcome beforeOutcome = outcome;
+      if (outcome == Outcome::Searching) {
+        if (!searchStep()) break;
+      } else {
+        if (!captureStep()) break;
+      }
+      if (buf.size() == before && outcome == beforeOutcome) break;  // needs more data
+    }
+  }
+
+  // One step while looking for the anchor's opening tag.
+  // Returns false when more data is needed.
+  bool searchStep() {
+    if (skipping) return skipOversizeTag();
+    const size_t lt = buf.find('<');
+    if (lt == std::string::npos) {
+      consume(buf.size());
+      return false;
+    }
+    if (lt > 0) consume(lt);
+    // Comment: skip to --> so fake tags inside never match.
+    if (buf.rfind("<!--", 0) == 0) {
+      const size_t end = buf.find("-->", 4);
+      if (end == std::string::npos) {
+        if (buf.size() > MAX_TAG_BYTES) consume(buf.size() - 2);  // keep possible split -->
+        return false;
+      }
+      consume(end + 3);
+      return true;
+    }
+    if (buf.size() < 4 && std::string_view("<!--").substr(0, buf.size()) == std::string_view(buf)) return false;
+    const size_t tagEnd = findTagEnd(buf);
+    if (tagEnd == std::string_view::npos) {
+      if (buf.size() > MAX_TAG_BYTES) {
+        skipping = true;
+        skipQuote = 0;
+        return skipOversizeTag();
+      }
+      return false;
+    }
+    Tag tag;
+    const bool parsed = parseTag(buf, tagEnd, tag);
+    if (parsed && !tag.closing) {
+      std::string_view id;
+      if (attributeValue(tag, "id", id) && id == anchor) {
+        classify(tag);
+        consume(tagEnd + 1);
+        return true;
+      }
+    }
+    consume(tagEnd + 1);
+    return true;
+  }
+
+  // Tag longer than MAX_TAG_BYTES: discard up to its '>' (quote-aware via a
+  // carried quote state across chunks). An id inside it is missed and the
+  // caller falls back to the normal jump.
+  bool skipOversizeTag() {
+    for (size_t i = 0; i < buf.size(); i++) {
+      const char c = buf[i];
+      if (skipQuote != 0) {
+        if (c == skipQuote) skipQuote = 0;
+      } else if (c == '"' || c == '\'') {
+        skipQuote = c;
+      } else if (c == '>') {
+        consume(i + 1);
+        skipping = false;
+        return true;
+      }
+    }
+    consume(buf.size());
+    return false;
+  }
+
+  void classify(const Tag& tag) {
+    std::string_view type;
+    std::string_view role;
+    const bool isFootnote = iequals(tag.name, "aside") && !tag.selfClosing &&
+                            ((attributeValue(tag, "epub:type", type) && containsWord(type, "footnote")) ||
+                             (attributeValue(tag, "role", role) && iequals(role, "doc-footnote")));
+    outcome = isFootnote ? Outcome::Capturing : Outcome::NotFootnote;
+  }
+
+  bool appendInner(std::string_view text) {
+    if (inner.size() + text.size() > MAX_PREVIEW_BYTES) {
+      outcome = Outcome::TooLarge;
+      return false;
+    }
+    inner.append(text);
+    return true;
+  }
+
+  // One step while capturing inner HTML, balancing nested <aside>.
+  bool captureStep() {
+    const size_t lt = buf.find('<');
+    if (lt == std::string::npos) {
+      // Keep a tail: a '<' cannot hide in plain text, so all is inner text.
+      if (!appendInner(buf)) return true;
+      consume(buf.size());
+      return false;
+    }
+    if (lt > 0) {
+      if (!appendInner(std::string_view(buf).substr(0, lt))) return true;
+      consume(lt);
+      return true;
+    }
+    if (buf.rfind("<!--", 0) == 0) {
+      const size_t end = buf.find("-->", 4);
+      if (end == std::string::npos) {
+        if (buf.size() > MAX_PREVIEW_BYTES - inner.size()) outcome = Outcome::TooLarge;
+        return false;
+      }
+      if (!appendInner(std::string_view(buf).substr(0, end + 3))) return true;
+      consume(end + 3);
+      return true;
+    }
+    if (buf.size() < 4 && std::string_view("<!--").substr(0, buf.size()) == std::string_view(buf)) return false;
+    const size_t tagEnd = findTagEnd(buf);
+    if (tagEnd == std::string_view::npos) {
+      // Incomplete tag: it will count as inner HTML unless it is the
+      // closing </aside>, which is short.
+      if (buf.size() > MAX_PREVIEW_BYTES - inner.size() + 16) outcome = Outcome::TooLarge;
+      return false;
+    }
+    Tag tag;
+    if (parseTag(buf, tagEnd, tag) && iequals(tag.name, "aside")) {
+      if (tag.closing) {
+        if (--depth == 0) {
+          outcome = Outcome::Found;
+          consume(tagEnd + 1);
+          return true;
+        }
+      } else if (!tag.selfClosing) {
+        depth++;
+      }
+    }
+    if (!appendInner(std::string_view(buf).substr(0, tagEnd + 1))) return true;
+    consume(tagEnd + 1);
+    return true;
+  }
+
+  std::string anchor;
+  std::string buf;
+  int depth = 1;
+  bool skipping = false;
+  char skipQuote = 0;
+};
+
+// Plain text of the first heading in the captured inner HTML.
+std::string headingText(std::string_view html) {
+  size_t pos = 0;
+  while ((pos = html.find('<', pos)) != std::string_view::npos) {
+    const size_t tagEnd = findTagEnd(html.substr(pos));
+    if (tagEnd == std::string_view::npos) break;
+    Tag tag;
+    if (parseTag(html.substr(pos), tagEnd, tag) && !tag.closing && tag.name.size() == 2 && lower(tag.name[0]) == 'h' &&
+        tag.name[1] >= '1' && tag.name[1] <= '4') {
+      const size_t innerStart = pos + tagEnd + 1;
+      size_t scan = innerStart;
+      int depth = 1;
+      while (scan < html.size()) {
+        const size_t lt = html.find('<', scan);
+        if (lt == std::string_view::npos) break;
+        const size_t end = findTagEnd(html.substr(lt));
+        if (end == std::string_view::npos) break;
+        Tag inner;
+        if (parseTag(html.substr(lt), end, inner) && iequals(inner.name, tag.name)) {
+          if (inner.closing && --depth == 0) {
+            std::string text;
+            bool inTag = false;
+            for (const char c : html.substr(innerStart, lt - innerStart)) {
+              if (c == '<') inTag = true;
+              else if (c == '>') inTag = false;
+              else if (!inTag) text += c;
+            }
+            if (!text.empty()) return text;
+            break;
+          }
+          if (!inner.closing && !inner.selfClosing) depth++;
+        }
+        scan = lt + end + 1;
+      }
+    }
+    pos += tagEnd + 1;
   }
   return {};
 }
@@ -162,19 +361,15 @@ bool extractFootnotePreview(const Epub& epub, const std::string& href, const int
   if (itemHref.empty()) return false;
 
   PreviewSink sink(anchor);
-  epub.readItemContentsToStream(itemHref, sink, 1024, true);
-  if (!sink.located || sink.oversize) return false;
+  const bool streamOk = epub.readItemContentsToStream(itemHref, sink, 1024, true);
+  // A terminal outcome means we stopped the stream on purpose; only a
+  // non-terminal outcome at EOF distinguishes IO error from not-found,
+  // and both fall back to the normal jump.
+  if (sink.outcome != Outcome::Found) return false;
+  (void)streamOk;
+  if (sink.inner.empty()) return false;
 
-  const std::string& html = sink.data;
-  if (!startsWithTag(html, "aside")) return false;
-  const bool isFootnote = containsWord(attributeValue(html, "epub:type"), "footnote") ||
-                          attributeValue(html, "role") == "doc-footnote";
-  if (!isFootnote) return false;
-
-  std::string inner;
-  if (!captureInnerHtml(html, "aside", inner) || inner.empty() || inner.size() > MAX_PREVIEW_BYTES) return false;
-
-  out.title = headingText(inner);
-  out.html = std::move(inner);
+  out.title = headingText(sink.inner);
+  out.html = std::move(sink.inner);
   return true;
 }
