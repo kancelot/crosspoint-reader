@@ -765,10 +765,10 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   if (footnoteHref) {
     const Rect button = footnoteButtonRect();
     renderer.drawRect(button.x, button.y, button.width, button.height, true);
-    const char* label = tr(STR_GO_TO_PASSAGE);
-    const int textWidth = renderer.getTextWidth(fontId, label);
+    const std::string label = renderer.truncatedText(fontId, tr(STR_GO_TO_PASSAGE), button.width);
+    const int textWidth = renderer.getTextWidth(fontId, label.c_str());
     renderer.drawText(fontId, button.x + (button.width - textWidth) / 2,
-                      button.y + (button.height - renderer.getLineHeight(fontId)) / 2, label, true);
+                      button.y + (button.height - renderer.getLineHeight(fontId)) / 2, label.c_str(), true);
   }
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), lookup ? tr(STR_LOOKUP) : (footnoteHref ? tr(STR_OPEN) : ""),
                                             (currentPage > 0 ? "<" : ""), (currentPage + 1 < totalPages ? ">" : ""));

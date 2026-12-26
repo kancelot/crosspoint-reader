@@ -185,6 +185,19 @@ class PreviewSink final : public Print {
   // Returns false when more data is needed.
   bool searchStep() {
     if (skipping) return skipOversizeTag();
+    if (inComment) {
+      // Inside a comment: only --> ends it, however long it is. Keep the
+      // last 2 bytes so a split --> across chunks is still found; fake
+      // tags inside the comment never match.
+      const size_t end = buf.find("-->");
+      if (end == std::string::npos) {
+        if (buf.size() > 2) consume(buf.size() - 2);
+        return false;
+      }
+      consume(end + 3);
+      inComment = false;
+      return true;
+    }
     const size_t lt = buf.find('<');
     if (lt == std::string::npos) {
       consume(buf.size());
@@ -193,12 +206,8 @@ class PreviewSink final : public Print {
     if (lt > 0) consume(lt);
     // Comment: skip to --> so fake tags inside never match.
     if (buf.rfind("<!--", 0) == 0) {
-      const size_t end = buf.find("-->", 4);
-      if (end == std::string::npos) {
-        if (buf.size() > MAX_TAG_BYTES) consume(buf.size() - 2);  // keep possible split -->
-        return false;
-      }
-      consume(end + 3);
+      inComment = true;
+      consume(4);
       return true;
     }
     if (buf.size() < 4 && std::string_view("<!--").substr(0, buf.size()) == std::string_view(buf)) return false;
@@ -316,9 +325,9 @@ class PreviewSink final : public Print {
   std::string buf;
   int depth = 1;
   bool skipping = false;
+  bool inComment = false;
   char skipQuote = 0;
 };
-
 
 // Decodes the common named entities and numeric character references;
 // anything unrecognised is left as-is.
@@ -326,32 +335,55 @@ std::string decodeEntities(std::string_view text) {
   std::string out;
   out.reserve(text.size());
   for (size_t i = 0; i < text.size();) {
-    if (text[i] != '&') { out += text[i++]; continue; }
+    if (text[i] != '&') {
+      out += text[i++];
+      continue;
+    }
     const size_t semi = text.find(';', i);
-    if (semi == std::string_view::npos || semi - i > 10) { out += text[i++]; continue; }
+    if (semi == std::string_view::npos || semi - i > 10) {
+      out += text[i++];
+      continue;
+    }
     const std::string_view ent = text.substr(i + 1, semi - i - 1);
     uint32_t cp = 0;
     bool ok = true;
-    if (ent == "amp") cp = '&';
-    else if (ent == "lt") cp = '<';
-    else if (ent == "gt") cp = '>';
-    else if (ent == "quot") cp = '"';
-    else if (ent == "apos") cp = '\'';
+    if (ent == "amp")
+      cp = '&';
+    else if (ent == "lt")
+      cp = '<';
+    else if (ent == "gt")
+      cp = '>';
+    else if (ent == "quot")
+      cp = '"';
+    else if (ent == "apos")
+      cp = '\'';
     else if (ent.size() > 1 && ent[0] == '#') {
       const bool hex = ent.size() > 2 && (ent[1] == 'x' || ent[1] == 'X');
       const std::string_view digits = ent.substr(hex ? 2 : 1);
       if (digits.empty()) ok = false;
       for (const char c : digits) {
-        const int v = (c >= '0' && c <= '9') ? c - '0'
+        const int v = (c >= '0' && c <= '9')   ? c - '0'
                       : (c >= 'a' && c <= 'f') ? c - 'a' + 10
-                      : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
-        if (v < 0 || (!hex && v > 9)) { ok = false; break; }
+                      : (c >= 'A' && c <= 'F') ? c - 'A' + 10
+                                               : -1;
+        if (v < 0 || (!hex && v > 9)) {
+          ok = false;
+          break;
+        }
         cp = cp * (hex ? 16 : 10) + static_cast<uint32_t>(v);
-        if (cp > 0x10FFFF) { ok = false; break; }
+        if (cp > 0x10FFFF) {
+          ok = false;
+          break;
+        }
       }
-    } else ok = false;
-    if (!ok || cp == 0) { out += text[i++]; continue; }
-    if (cp < 0x80) out += static_cast<char>(cp);
+    } else
+      ok = false;
+    if (!ok || cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF)) {
+      out += text[i++];
+      continue;
+    }
+    if (cp < 0x80)
+      out += static_cast<char>(cp);
     else if (cp < 0x800) {
       out += static_cast<char>(0xC0 | (cp >> 6));
       out += static_cast<char>(0x80 | (cp & 0x3F));
@@ -370,10 +402,22 @@ std::string decodeEntities(std::string_view text) {
   return out;
 }
 
-std::string trim(std::string_view text) {
-  while (!text.empty() && isSpace(text.front())) text.remove_prefix(1);
-  while (!text.empty() && isSpace(text.back())) text.remove_suffix(1);
-  return std::string(text);
+// Trims and collapses inner whitespace runs (pretty-printed XHTML
+// headings) to single spaces.
+std::string collapseWhitespace(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  bool pendingSpace = false;
+  for (const char c : text) {
+    if (isSpace(c)) {
+      pendingSpace = !out.empty();
+    } else {
+      if (pendingSpace) out += ' ';
+      pendingSpace = false;
+      out += c;
+    }
+  }
+  return out;
 }
 
 // URL-decodes a href fragment; literal '+' stays '+', malformed % escapes
@@ -382,8 +426,10 @@ std::string urlDecodeFragment(std::string_view text) {
   std::string out;
   out.reserve(text.size());
   const auto hexVal = [](char c) {
-    return (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10
-           : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+    return (c >= '0' && c <= '9')   ? c - '0'
+           : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+           : (c >= 'A' && c <= 'F') ? c - 'A' + 10
+                                    : -1;
   };
   for (size_t i = 0; i < text.size(); i++) {
     if (text[i] == '%' && i + 2 < text.size()) {
@@ -408,8 +454,8 @@ std::string headingText(std::string& html) {
     const size_t tagEnd = findTagEnd(std::string_view(html).substr(pos));
     if (tagEnd == std::string_view::npos) break;
     Tag tag;
-    if (parseTag(std::string_view(html).substr(pos), tagEnd, tag) && !tag.closing && tag.name.size() == 2 && lower(tag.name[0]) == 'h' &&
-        tag.name[1] >= '1' && tag.name[1] <= '4') {
+    if (parseTag(std::string_view(html).substr(pos), tagEnd, tag) && !tag.closing && tag.name.size() == 2 &&
+        lower(tag.name[0]) == 'h' && tag.name[1] >= '1' && tag.name[1] <= '4') {
       const size_t innerStart = pos + tagEnd + 1;
       size_t scan = innerStart;
       int depth = 1;
@@ -424,11 +470,14 @@ std::string headingText(std::string& html) {
             std::string text;
             bool inTag = false;
             for (const char c : std::string_view(html).substr(innerStart, lt - innerStart)) {
-              if (c == '<') inTag = true;
-              else if (c == '>') inTag = false;
-              else if (!inTag) text += c;
+              if (c == '<')
+                inTag = true;
+              else if (c == '>')
+                inTag = false;
+              else if (!inTag)
+                text += c;
             }
-            text = trim(decodeEntities(text));
+            text = collapseWhitespace(decodeEntities(text));
             if (!text.empty()) {
               html.erase(pos, lt + end + 1 - pos);
               return text;
@@ -453,7 +502,7 @@ bool extractFootnotePreview(const Epub& epub, const std::string& href, const int
   if (hashPos == std::string::npos || hashPos + 1 >= href.size()) return false;
 #if defined(ESP_PLATFORM) && !defined(SIMULATOR)
   if (ESP.getMaxAllocHeap() < MIN_MAX_ALLOC_HEAP || ESP.getFreeHeap() < MIN_FREE_HEAP) {
-    LOG_DBG("FNPR", "Heap too low for footnote preview (free %u, max block %u), falling back to jump",
+    LOG_INF("FNPR", "Heap too low for footnote preview (free %u, max block %u), falling back to jump",
             static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getMaxAllocHeap()));
     return false;
   }

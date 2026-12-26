@@ -12,9 +12,10 @@
 
 #include "ClipSelectionActivity.h"
 #include "activities/Activity.h"
-#include "components/UITheme.h"
 #include "util/ButtonNavigator.h"
 #include "util/Dictionary.h"
+
+struct Rect;
 
 // Paged viewer for one dictionary definition. HTML definitions are laid out
 // through the EPUB chapter parser into styled Pages; anything else (plain
