@@ -1,18 +1,19 @@
 #include "FootnotePreview.h"
 
 #include <Epub.h>
+#include <HalMemory.h>
 #include <Logging.h>
 #include <Print.h>
 
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #if defined(ESP_PLATFORM) && !defined(SIMULATOR)
-#include <Arduino.h>
+#include <esp_timer.h>
 #endif
 
 namespace {
@@ -22,9 +23,11 @@ constexpr size_t MAX_PREVIEW_BYTES = 16 * 1024;
 // A single tag kept while searching for the anchor. Longer tags are skipped
 // (bounded memory); a footnote opening tag is far below this.
 constexpr size_t MAX_TAG_BYTES = 4 * 1024;
-// Heap guard: with -fno-exceptions an allocation failure aborts instead of
-// falling back, so refuse extraction when the heap is critically low.
-// Peak use is ~16 KiB inner + one tag buffer plus card layout headroom.
+// Heap guard on internal heap (combined free hides internal pressure on
+// PSRAM boards): with -fno-exceptions an allocation failure aborts instead
+// of falling back, so refuse extraction when internal heap is critically
+// low. Thresholds provisional until device measurement. Peak use is
+// ~16 KiB inner + one tag buffer plus card layout headroom.
 constexpr size_t MIN_MAX_ALLOC_HEAP = 48 * 1024;
 constexpr size_t MIN_FREE_HEAP = 64 * 1024;
 
@@ -137,7 +140,7 @@ enum class Outcome { Searching, Capturing, Found, NotFootnote, TooLarge };
 // plus one incomplete tag. Stops the stream as soon as the outcome is known.
 class PreviewSink final : public Print {
  public:
-  explicit PreviewSink(std::string anchor) : anchor(std::move(anchor)) { inner.reserve(4096); }
+  explicit PreviewSink(std::string anchor) : anchor(std::move(anchor)) { inner.reserve(MAX_PREVIEW_BYTES); }
 
   size_t write(const uint8_t* buffer, size_t size) override {
     if (terminal()) return 0;
@@ -302,8 +305,12 @@ class PreviewSink final : public Print {
   static constexpr size_t kTruncationReserve = 512;
 
   // Closing tags for elements still open in inner, innermost first.
-  std::string closingTags() const {
-    std::vector<std::string> stack;
+  // Fixed stack, no allocation; views point into inner and are consumed
+  // immediately. Returns false when nesting exceeds the stack: caller
+  // must fall back rather than emit incomplete closers.
+  bool closingTags(std::string& out) const {
+    std::array<std::string_view, 32> stack;
+    size_t depth = 0;
     size_t pos = 0;
     while (pos < inner.size()) {
       const size_t lt = inner.find('<', pos);
@@ -315,25 +322,26 @@ class PreviewSink final : public Print {
         const bool isVoid = iequals(tag.name, "br") || iequals(tag.name, "hr") || iequals(tag.name, "img") ||
                             iequals(tag.name, "meta") || iequals(tag.name, "link") || iequals(tag.name, "input");
         if (tag.closing) {
-          for (size_t i = stack.size(); i-- > 0;) {
+          for (size_t i = depth; i-- > 0;) {
             if (iequals(stack[i], tag.name)) {
-              stack.resize(i);
+              depth = i;
               break;
             }
           }
-        } else if (!tag.selfClosing && !isVoid && stack.size() < 32) {
-          stack.emplace_back(tag.name);
+        } else if (!tag.selfClosing && !isVoid) {
+          if (depth >= stack.size()) return false;
+          stack[depth++] = tag.name;
         }
       }
       pos = lt + tagEnd + 1;
     }
-    std::string out;
-    for (size_t i = stack.size(); i-- > 0;) {
+    out.clear();
+    for (size_t i = depth; i-- > 0;) {
       out += "</";
       out += stack[i];
       out += '>';
     }
-    return out;
+    return true;
   }
 
   // Cut point in text[0..limit]: word boundary, never inside a UTF-8
@@ -431,6 +439,36 @@ class PreviewSink final : public Print {
     return false;
   }
 
+  // Plain-text preview from captured HTML: strip tags, keep entities,
+  // heading preserved for the card title.
+  void plainPreview(size_t budget) {
+    size_t headingStart = 0;
+    size_t headingEnd = 0;
+    std::string heading;
+    const bool hasHeading = firstHeading(headingStart, headingEnd, heading);
+    std::string text;
+    text.reserve(kTruncatedBytes);
+    bool inTag = false;
+    for (size_t i = 0; i < inner.size(); i++) {
+      if (hasHeading && i >= headingStart && i < headingEnd) continue;
+      const char c = inner[i];
+      if (c == '<')
+        inTag = true;
+      else if (c == '>')
+        inTag = false;
+      else if (!inTag && text.size() < kTruncatedBytes)
+        text += c;
+    }
+    const size_t overhead = heading.size() + 7;  // <p>...</p>
+    text.resize(safeCut(text, budget > overhead ? budget - overhead : 0));
+    inner.clear();
+    inner.append(heading);
+    inner.append("<p>");
+    inner.append(text);
+    inner.append("</p>");
+    makeTagSafe(inner);
+  }
+
   // Overflow: keep a preview instead of falling back to the jump.
   // Roll back to the last complete block; a very early checkpoint is
   // filled from the following block up to the budget instead of showing
@@ -446,38 +484,19 @@ class PreviewSink final : public Print {
       inner.resize(cut > checkpoint ? cut : checkpoint);
       makeTagSafe(inner);
     } else {
-      // Plain-text preview from captured HTML: strip tags, keep entities.
-      size_t headingStart = 0;
-      size_t headingEnd = 0;
-      std::string heading;
-      const bool hasHeading = firstHeading(headingStart, headingEnd, heading);
-      std::string text;
-      text.reserve(kTruncatedBytes);
-      bool inTag = false;
-      for (size_t i = 0; i < inner.size(); i++) {
-        if (hasHeading && i >= headingStart && i < headingEnd) continue;
-        const char c = inner[i];
-        if (c == '<')
-          inTag = true;
-        else if (c == '>')
-          inTag = false;
-        else if (!inTag && text.size() < kTruncatedBytes)
-          text += c;
-      }
-      const size_t overhead = heading.size() + 7;  // <p>...</p>
-      text.resize(safeCut(text, budget > overhead ? budget - overhead : 0));
-      inner.clear();
-      inner.append(heading);
-      inner.append("<p>");
-      inner.append(text);
-      inner.append("</p>");
-      makeTagSafe(inner);
+      plainPreview(budget);
     }
     if (inner.size() > budget) {
       inner.resize(safeCut(inner, budget));
       makeTagSafe(inner);
     }
-    std::string closers = closingTags();
+    std::string closers;
+    if (!closingTags(closers)) {
+      // Nesting deeper than the fixed stack: plain-text preview instead
+      // of incomplete closers.
+      plainPreview(budget);
+      closingTags(closers);
+    }
     // Shrink inner (tag-safe) until closers + ellipsis fit; never cut a
     // closing tag itself. A few rounds suffice: each cut can only drop
     // open elements, which shortens closers too.
@@ -486,12 +505,15 @@ class PreviewSink final : public Print {
       if (excess >= inner.size()) break;
       inner.resize(safeCut(inner, inner.size() - excess));
       makeTagSafe(inner);
-      closers = closingTags();
+      if (!closingTags(closers)) {
+        plainPreview(budget);
+        closingTags(closers);
+        break;
+      }
     }
-    while (inner.size() + closers.size() + kEllipsis.size() > kTruncatedBytes) {
-      const size_t last = closers.rfind("</");
-      if (last == std::string::npos) break;
-      closers.resize(last);
+    if (inner.size() + closers.size() + kEllipsis.size() > kTruncatedBytes) {
+      plainPreview(budget);
+      closingTags(closers);
     }
     inner += closers;
     inner += kEllipsis;
@@ -805,13 +827,14 @@ bool extractFootnotePreview(const Epub& epub, const std::string& href, const int
                             FootnotePreview& out) {
   const size_t hashPos = href.find('#');
   if (hashPos == std::string::npos || hashPos + 1 >= href.size()) return false;
-#if defined(ESP_PLATFORM) && !defined(SIMULATOR)
-  if (ESP.getMaxAllocHeap() < MIN_MAX_ALLOC_HEAP || ESP.getFreeHeap() < MIN_FREE_HEAP) {
-    LOG_INF("FNPR", "Heap too low for footnote preview (free %u, max block %u), falling back to jump",
-            static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getMaxAllocHeap()));
+  const auto heap = HalMemory::getInternalHeap();
+  LOG_DBG("FNPR", "Footnote preview internal heap: free %u, largest block %u", static_cast<unsigned>(heap.freeBytes),
+          static_cast<unsigned>(heap.largestBlockBytes));
+  if (heap.largestBlockBytes < MIN_MAX_ALLOC_HEAP || heap.freeBytes < MIN_FREE_HEAP) {
+    LOG_INF("FNPR", "Heap too low for footnote preview (internal free %u, largest block %u), falling back to jump",
+            static_cast<unsigned>(heap.freeBytes), static_cast<unsigned>(heap.largestBlockBytes));
     return false;
   }
-#endif
   const std::string anchor = urlDecodeFragment(std::string_view(href).substr(hashPos + 1));
 
   const bool sameFile = !href.empty() && href[0] == '#';
@@ -822,12 +845,13 @@ bool extractFootnotePreview(const Epub& epub, const std::string& href, const int
 
   PreviewSink sink(anchor);
 #if defined(ESP_PLATFORM) && !defined(SIMULATOR)
-  const unsigned long startMs = millis();
+  const unsigned long startMs = static_cast<unsigned long>(esp_timer_get_time() / 1000);
 #endif
   const bool streamOk = epub.readItemContentsToStream(itemHref, sink, 1024, true);
 #if defined(ESP_PLATFORM) && !defined(SIMULATOR)
-  LOG_DBG("FNPR", "Footnote preview extraction: %lu ms, %u bytes fed, outcome %d", millis() - startMs,
-          static_cast<unsigned>(sink.bytesFed), static_cast<int>(sink.outcome));
+  LOG_DBG("FNPR", "Footnote preview extraction: %lu ms, %u bytes fed, outcome %d",
+          static_cast<unsigned long>(esp_timer_get_time() / 1000) - startMs, static_cast<unsigned>(sink.bytesFed),
+          static_cast<int>(sink.outcome));
 #endif
   // A terminal outcome means we stopped the stream on purpose; only a
   // non-terminal outcome at EOF distinguishes IO error from not-found,

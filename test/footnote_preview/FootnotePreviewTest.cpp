@@ -3,6 +3,7 @@
 #include <string>
 
 #include "Epub.h"
+#include "HalMemory.h"
 #include "util/FootnotePreview.h"
 
 namespace {
@@ -402,4 +403,30 @@ TEST(FootnotePreview, EarlyCheckpointFilledFromNextParagraph) {
       }
     }
   }
+}
+
+TEST(FootnotePreview, HeapGuardRejectsLowInternalHeap) {
+  FootnotePreview out;
+  const auto saved = HalMemory::internalHeap;
+  HalMemory::internalHeap.freeBytes = 32 * 1024;
+  EXPECT_FALSE(extract(kNote, "#fn1", out));
+  HalMemory::internalHeap = saved;
+  HalMemory::internalHeap.largestBlockBytes = 16 * 1024;
+  EXPECT_FALSE(extract(kNote, "#fn1", out));
+  HalMemory::internalHeap = saved;
+  EXPECT_TRUE(extract(kNote, "#fn1", out));
+}
+
+TEST(FootnotePreview, DeepNestingTruncationFallsBackToPlainPreview) {
+  std::string chapter = "<aside epub:type=\"footnote\" id=\"fn1\"><p>short</p>";
+  for (int i = 0; i < 40; i++) chapter += "<div>";
+  chapter += std::string(20000, 'x');
+  for (int i = 0; i < 40; i++) chapter += "</div>";
+  chapter += "</aside>";
+  FootnotePreview out;
+  ASSERT_TRUE(extract(chapter, "#fn1", out));
+  EXPECT_LE(out.html.size(), 12288u);
+  EXPECT_EQ(out.html.find("<div>"), std::string::npos);  // plain preview, no incomplete closers
+  EXPECT_NE(out.html.find("short"), std::string::npos);
+  EXPECT_NE(out.html.find("\xe2\x80\xa6"), std::string::npos);
 }
