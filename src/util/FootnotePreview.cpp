@@ -140,6 +140,7 @@ class PreviewSink final : public Print {
 
   size_t write(const uint8_t* buffer, size_t size) override {
     if (terminal()) return 0;
+    bytesFed += size;
     buf.append(reinterpret_cast<const char*>(buffer), size);
     process();
     return terminal() ? 0 : size;
@@ -148,6 +149,7 @@ class PreviewSink final : public Print {
 
   Outcome outcome = Outcome::Searching;
   std::string inner;
+  size_t bytesFed = 0;
 
  private:
   bool terminal() const {
@@ -182,37 +184,60 @@ class PreviewSink final : public Print {
 
   // One step while looking for the anchor's opening tag.
   // Returns false when more data is needed.
-  bool searchStep() {
-    if (skipping) return skipOversizeTag();
-    if (inComment) {
-      // Inside a comment: only --> ends it, however long it is. Keep the
-      // last 2 bytes so a split --> across chunks is still found; fake
-      // tags inside the comment never match.
-      const size_t end = buf.find("-->");
-      if (end == std::string::npos) {
-        if (buf.size() > 2) consume(buf.size() - 2);
-        return false;
-      }
-      consume(end + 3);
-      inComment = false;
+  // Inside a comment or CDATA section: only its terminator ends it,
+  // however long it is. Keep a tail so a split terminator across chunks
+  // is still found; fake tags inside never match and content is dropped.
+  bool skipSection() {
+    const std::string_view terminator = inCdata ? "]]>" : "-->";
+    const size_t end = buf.find(terminator);
+    if (end == std::string::npos) {
+      const size_t keep = terminator.size() - 1;
+      if (buf.size() > keep) consume(buf.size() - keep);
+      return false;
+    }
+    consume(end + terminator.size());
+    inComment = false;
+    inCdata = false;
+    return true;
+  }
+
+  // True when buf starts with a comment/CDATA opener; sets the skip state.
+  // Also true (without state) when buf is a partial opener needing more data.
+  bool sectionOpener(bool& needsMore) {
+    needsMore = false;
+    if (buf.rfind("<!--", 0) == 0) {
+      inComment = true;
+      consume(4);
       return true;
     }
+    if (buf.rfind("<![CDATA[", 0) == 0) {
+      inComment = true;
+      inCdata = true;
+      consume(9);
+      return true;
+    }
+    if (buf.size() < 9 && (std::string_view("<!--").substr(0, buf.size()) == std::string_view(buf) ||
+                           std::string_view("<![CDATA[").substr(0, buf.size()) == std::string_view(buf))) {
+      needsMore = true;
+      return true;
+    }
+    return false;
+  }
+
+  bool searchStep() {
+    if (skipping) return skipOversizeTag();
+    if (inComment) return skipSection();
     const size_t lt = buf.find('<');
     if (lt == std::string::npos) {
       consume(buf.size());
       return false;
     }
     if (lt > 0) consume(lt);
-    // Comment: skip to --> so fake tags inside never match.
-    if (buf.rfind("<!--", 0) == 0) {
-      inComment = true;
-      consume(4);
-      return true;
-    }
-    if (buf.size() < 4 && std::string_view("<!--").substr(0, buf.size()) == std::string_view(buf)) return false;
+    bool needsMore = false;
+    if (sectionOpener(needsMore)) return !needsMore;
     const size_t tagEnd = findTagEnd(buf);
     if (tagEnd == std::string_view::npos) {
-      if (buf.size() > MAX_TAG_BYTES) {
+      if (buf.size() > MAX_TAG_BYTES + 1) {
         skipping = true;
         skipQuote = 0;
         return skipOversizeTag();
@@ -277,20 +302,62 @@ class PreviewSink final : public Print {
     return true;
   }
 
-  // One step while capturing inner HTML, balancing nested <aside>.
-  // Comments are dropped, not captured, so they do not count toward the
-  // preview limit however long they are.
-  bool captureStep() {
-    if (inComment) {
-      const size_t end = buf.find("-->");
-      if (end == std::string::npos) {
-        if (buf.size() > 2) consume(buf.size() - 2);
-        return false;
-      }
+  // Appends CDATA text escaped for HTML; the escaped form counts toward
+  // the preview limit.
+  bool appendEscapedInner(std::string_view text) {
+    size_t escaped = text.size();
+    for (const char c : text) {
+      if (c == '&')
+        escaped += 4;  // &amp;
+      else if (c == '<' || c == '>')
+        escaped += 3;  // &lt; / &gt;
+    }
+    if (inner.size() + escaped > MAX_PREVIEW_BYTES) {
+      outcome = Outcome::TooLarge;
+      return false;
+    }
+    size_t start = 0;
+    for (size_t i = 0; i < text.size(); i++) {
+      const char* entity = text[i] == '&' ? "&amp;" : text[i] == '<' ? "&lt;" : text[i] == '>' ? "&gt;" : nullptr;
+      if (entity == nullptr) continue;
+      inner.append(text.substr(start, i - start));
+      inner.append(entity);
+      start = i + 1;
+    }
+    inner.append(text.substr(start));
+    return true;
+  }
+
+  // Captures CDATA content as escaped text. Only ]]> ends it, so a fake
+  // </aside> inside cannot end capture. A trailing ] or ]] is held back
+  // in case the terminator is split across chunks.
+  bool captureCdataStep() {
+    const size_t end = buf.find("]]>");
+    if (end != std::string::npos) {
+      if (!appendEscapedInner(std::string_view(buf).substr(0, end))) return true;
       consume(end + 3);
       inComment = false;
+      inCdata = false;
       return true;
     }
+    size_t keep = 0;
+    if (buf.size() >= 2 && buf.compare(buf.size() - 2, 2, "]]") == 0)
+      keep = 2;
+    else if (!buf.empty() && buf.back() == ']')
+      keep = 1;
+    if (buf.size() > keep) {
+      if (!appendEscapedInner(std::string_view(buf).substr(0, buf.size() - keep))) return true;
+      consume(buf.size() - keep);
+    }
+    return false;  // needs more data
+  }
+
+  // One step while capturing inner HTML, balancing nested <aside>.
+  // Comments are dropped and do not count toward the preview limit;
+  // CDATA content is kept as escaped text and does count.
+  bool captureStep() {
+    if (inCdata) return captureCdataStep();
+    if (inComment) return skipSection();
     const size_t lt = buf.find('<');
     if (lt == std::string::npos) {
       // Keep a tail: a '<' cannot hide in plain text, so all is inner text.
@@ -303,12 +370,8 @@ class PreviewSink final : public Print {
       consume(lt);
       return true;
     }
-    if (buf.rfind("<!--", 0) == 0) {
-      inComment = true;
-      consume(4);
-      return true;
-    }
-    if (buf.size() < 4 && std::string_view("<!--").substr(0, buf.size()) == std::string_view(buf)) return false;
+    bool needsMore = false;
+    if (sectionOpener(needsMore)) return !needsMore;
     const size_t tagEnd = findTagEnd(buf);
     if (tagEnd == std::string_view::npos) {
       // Incomplete tag: it will count as inner HTML unless it is the
@@ -338,6 +401,7 @@ class PreviewSink final : public Print {
   int depth = 1;
   bool skipping = false;
   bool inComment = false;
+  bool inCdata = false;
   char skipQuote = 0;
 };
 
@@ -528,7 +592,14 @@ bool extractFootnotePreview(const Epub& epub, const std::string& href, const int
   if (itemHref.empty()) return false;
 
   PreviewSink sink(anchor);
+#if defined(ESP_PLATFORM) && !defined(SIMULATOR)
+  const unsigned long startMs = millis();
+#endif
   const bool streamOk = epub.readItemContentsToStream(itemHref, sink, 1024, true);
+#if defined(ESP_PLATFORM) && !defined(SIMULATOR)
+  LOG_DBG("FNPR", "Footnote preview extraction: %lu ms, %u bytes fed, outcome %d", millis() - startMs,
+          static_cast<unsigned>(sink.bytesFed), static_cast<int>(sink.outcome));
+#endif
   // A terminal outcome means we stopped the stream on purpose; only a
   // non-terminal outcome at EOF distinguishes IO error from not-found,
   // and both fall back to the normal jump.

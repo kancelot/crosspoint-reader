@@ -149,3 +149,124 @@ TEST(FootnotePreview, OversizeOpeningTagFallsBack) {
   EXPECT_FALSE(extract(chapter, "#fn1", out, 1024));
   EXPECT_FALSE(extract(chapter, "#fn1", out, 7));
 }
+
+TEST(FootnotePreview, CdataInsideNotePreservedEscaped) {
+  // CDATA content is kept as escaped text: fake closing tag inside does
+  // not end capture and markup reaches the card escaped.
+  const std::string chapter =
+      "<aside epub:type=\"footnote\" id=\"fn1\"><p>before</p><![CDATA[ </aside> <p>secret & more</p> ]]>"
+      "<p>after</p></aside>";
+  FootnotePreview out;
+  for (const size_t chunk : {1024, 3, 1}) {
+    ASSERT_TRUE(extract(chapter, "#fn1", out, chunk));
+    EXPECT_NE(out.html.find("after"), std::string::npos);
+    EXPECT_NE(out.html.find("&lt;/aside&gt;"), std::string::npos);
+    EXPECT_NE(out.html.find("&lt;p&gt;secret &amp; more&lt;/p&gt;"), std::string::npos);
+    EXPECT_EQ(out.html.find("<p>secret"), std::string::npos);
+  }
+  // Escaped CDATA counts toward the preview limit.
+  const std::string big =
+      "<aside epub:type=\"footnote\" id=\"fn1\"><![CDATA[" + std::string(20000, 'x') + "]]></aside>";
+  EXPECT_FALSE(extract(big, "#fn1", out, 1024));
+  EXPECT_FALSE(extract(big, "#fn1", out, 3));
+  // CDATA before the note with a fake aside inside is skipped in search too.
+  const std::string chapter2 =
+      "<![CDATA[<aside epub:type=\"footnote\" id=\"fn1\"><p>fake</p></aside>]]>" + std::string(kNote);
+  for (const size_t chunk : {1024, 3, 1}) {
+    ASSERT_TRUE(extract(chapter2, "#fn1", out, chunk));
+    EXPECT_NE(out.html.find("Body text."), std::string::npos);
+    EXPECT_EQ(out.html.find("fake"), std::string::npos);
+  }
+}
+
+TEST(FootnotePreview, CommentCdataMutualNestingSearch) {
+  // --> and <!-- inside CDATA do not affect it; <![CDATA[ and ]]> inside a
+  // comment do not affect it. Fake asides in either must not match.
+  const std::string chapter =
+      "<![CDATA[ --> <!-- <aside epub:type=\"footnote\" id=\"fn1\"><p>fake1</p></aside> ]]>"
+      "<!-- <![CDATA[ ]]> <aside epub:type=\"footnote\" id=\"fn1\"><p>fake2</p></aside> -->" +
+      std::string(kNote);
+  FootnotePreview out;
+  for (const size_t chunk : {1024, 3, 1}) {
+    ASSERT_TRUE(extract(chapter, "#fn1", out, chunk));
+    EXPECT_NE(out.html.find("Body text."), std::string::npos);
+    EXPECT_EQ(out.html.find("fake"), std::string::npos);
+  }
+}
+
+TEST(FootnotePreview, CommentCdataMutualNestingCapture) {
+  const std::string chapter =
+      "<aside epub:type=\"footnote\" id=\"fn1\"><p>before</p>"
+      "<![CDATA[ --> <!-- </aside> ]]>"
+      "<!-- <![CDATA[ ]]> </aside> -->"
+      "<p>after</p></aside>";
+  FootnotePreview out;
+  for (const size_t chunk : {1024, 3, 1}) {
+    ASSERT_TRUE(extract(chapter, "#fn1", out, chunk));
+    EXPECT_NE(out.html.find("after"), std::string::npos);
+    EXPECT_NE(out.html.find("--&gt;"), std::string::npos);
+    EXPECT_NE(out.html.find("&lt;!--"), std::string::npos);
+    EXPECT_NE(out.html.find("&lt;/aside&gt;"), std::string::npos);
+    EXPECT_EQ(out.html.find("<![CDATA["), std::string::npos);
+  }
+}
+
+TEST(FootnotePreview, CdataEscapedExactLimit) {
+  // '&' escapes to 5 bytes: 3276 * 5 + 4 == 16384 == MAX_PREVIEW_BYTES.
+  const std::string exact = std::string(3276, '&') + "abcd";
+  FootnotePreview out;
+  for (const size_t chunk : {1024, 3}) {
+    ASSERT_TRUE(
+        extract("<aside epub:type=\"footnote\" id=\"fn1\"><![CDATA[" + exact + "]]></aside>", "#fn1", out, chunk));
+    EXPECT_EQ(out.html.size(), 16384u);
+    // One byte over the escaped limit falls back.
+    EXPECT_FALSE(
+        extract("<aside epub:type=\"footnote\" id=\"fn1\"><![CDATA[" + exact + "e]]></aside>", "#fn1", out, chunk));
+  }
+}
+
+TEST(FootnotePreview, CdataHeadingTitleRoundtrip) {
+  FootnotePreview out;
+  ASSERT_TRUE(extract(
+      "<aside epub:type=\"footnote\" id=\"fn1\"><h3><![CDATA[A < B & C]]></h3><p>body</p></aside>", "#fn1", out, 3));
+  EXPECT_EQ(out.title, "A < B & C");
+  EXPECT_EQ(out.html.find("A &lt;"), std::string::npos);  // heading cut
+  EXPECT_NE(out.html.find("body"), std::string::npos);
+}
+
+TEST(FootnotePreview, UnquotedId) {
+  FootnotePreview out;
+  ASSERT_TRUE(extract("<aside epub:type=footnote id=fn1><p>uq body</p></aside>", "#fn1", out));
+  EXPECT_NE(out.html.find("uq body"), std::string::npos);
+  // Unquoted value followed by /> on another element before the note.
+  ASSERT_TRUE(extract("<p><br class=x/></p><aside epub:type=\"footnote\" id=\"fn1\"><p>body</p></aside>", "#fn1", out));
+  EXPECT_NE(out.html.find("body"), std::string::npos);
+}
+
+TEST(FootnotePreview, NestedHeadingSpanTitle) {
+  FootnotePreview out;
+  ASSERT_TRUE(
+      extract("<aside epub:type=\"footnote\" id=\"fn1\"><h3><span>Name</span></h3><p>body</p></aside>", "#fn1", out));
+  EXPECT_EQ(out.title, "Name");
+  EXPECT_EQ(out.html.find("Name"), std::string::npos);
+  EXPECT_NE(out.html.find("body"), std::string::npos);
+}
+
+TEST(FootnotePreview, BacklinkKept) {
+  FootnotePreview out;
+  ASSERT_TRUE(extract("<aside epub:type=\"footnote\" id=\"fn1\"><p>body <a href=\"#ref1\">back</a></p></aside>",
+                      "#fn1", out));
+  EXPECT_NE(out.html.find("href=\"#ref1\""), std::string::npos);
+}
+
+TEST(FootnotePreview, OpeningTagExactlyAtLimit) {
+  // tagEnd == MAX_TAG_BYTES (4096) passes; one byte more falls back.
+  const std::string prefix = "<aside epub:type=\"footnote\" data-pad=\"";
+  const std::string suffix = "\" id=\"fn1\">";
+  const size_t pad = 4097 - prefix.size() - suffix.size();  // tagEnd == 4096
+  FootnotePreview out;
+  ASSERT_TRUE(extract(prefix + std::string(pad, 'p') + suffix + "<p>body</p></aside>", "#fn1", out, 1024));
+  EXPECT_NE(out.html.find("body"), std::string::npos);
+  EXPECT_FALSE(extract(prefix + std::string(pad + 1, 'p') + suffix + "<p>body</p></aside>", "#fn1", out, 1024));
+  EXPECT_FALSE(extract(prefix + std::string(pad + 1, 'p') + suffix + "<p>body</p></aside>", "#fn1", out, 7));
+}
