@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #if defined(ESP_PLATFORM) && !defined(SIMULATOR)
 #include <Arduino.h>
@@ -148,6 +149,7 @@ class PreviewSink final : public Print {
   size_t write(uint8_t c) override { return write(&c, 1); }
 
   Outcome outcome = Outcome::Searching;
+  bool truncated = false;
   std::string inner;
   size_t bytesFed = 0;
 
@@ -293,28 +295,136 @@ class PreviewSink final : public Print {
     outcome = isFootnote ? Outcome::Capturing : Outcome::NotFootnote;
   }
 
-  bool appendInner(std::string_view text) {
+  static constexpr std::string_view kEllipsis = "<p>\xe2\x80\xa6</p>";
+  // Truncated previews target 12 KiB, leaving renderer headroom under
+  // the 16 KiB styled-HTML hard cap. Reserve covers closing tags +
+  // ellipsis after a checkpoint.
+  static constexpr size_t kTruncatedBytes = 12 * 1024;
+  static constexpr size_t kTruncationReserve = 512;
+
+  // Closing tags for elements still open in inner, innermost first.
+  std::string closingTags() const {
+    std::vector<std::string> stack;
+    size_t pos = 0;
+    while (pos < inner.size()) {
+      const size_t lt = inner.find('<', pos);
+      if (lt == std::string::npos) break;
+      const size_t tagEnd = findTagEnd(std::string_view(inner).substr(lt));
+      if (tagEnd == std::string::npos) break;
+      Tag tag;
+      if (parseTag(std::string_view(inner).substr(lt), tagEnd, tag)) {
+        const bool isVoid = iequals(tag.name, "br") || iequals(tag.name, "hr") || iequals(tag.name, "img") ||
+                            iequals(tag.name, "meta") || iequals(tag.name, "link") || iequals(tag.name, "input");
+        if (tag.closing) {
+          for (size_t i = stack.size(); i-- > 0;) {
+            if (iequals(stack[i], tag.name)) {
+              stack.resize(i);
+              break;
+            }
+          }
+        } else if (!tag.selfClosing && !isVoid && stack.size() < 32) {
+          stack.emplace_back(tag.name);
+        }
+      }
+      pos = lt + tagEnd + 1;
+    }
+    std::string out;
+    for (size_t i = stack.size(); i-- > 0;) {
+      out += "</";
+      out += stack[i];
+      out += '>';
+    }
+    return out;
+  }
+
+  // Cut point in text[0..limit]: word boundary, never inside a UTF-8
+  // sequence or an entity reference.
+  static size_t safeCut(std::string_view text, size_t limit) {
+    size_t cut = limit < text.size() ? limit : text.size();
+    while (cut > 0 && cut < text.size() && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) cut--;
+    const size_t amp = text.rfind('&', cut == 0 ? 0 : cut - 1);
+    if (amp != std::string_view::npos && amp < cut && text.find(';', amp) >= cut) cut = amp;
+    const size_t space = text.rfind(' ', cut == 0 ? 0 : cut - 1);
+    if (space != std::string_view::npos && space > cut / 2) cut = space;
+    return cut;
+  }
+
+  // Overflow: keep a preview instead of falling back to the jump.
+  // Roll back to the last complete block when there is one; otherwise
+  // fill with the incoming text (or plain text of what was captured).
+  bool truncatePreview(std::string_view incomingText) {
+    truncated = true;
+    if (checkpoint > 0) {
+      inner.resize(checkpoint);
+    } else if (!incomingText.empty()) {
+      const size_t budget = kTruncatedBytes - kTruncationReserve;
+      if (inner.size() < budget) {
+        inner.append(incomingText.substr(0, safeCut(incomingText, budget - inner.size())));
+      }
+    } else {
+      // Plain-text preview from captured HTML: strip tags, keep entities.
+      std::string text;
+      bool inTag = false;
+      for (const char c : inner) {
+        if (c == '<')
+          inTag = true;
+        else if (c == '>')
+          inTag = false;
+        else if (!inTag && text.size() < MAX_PREVIEW_BYTES)
+          text += c;
+      }
+      text.resize(safeCut(text, kTruncatedBytes - kTruncationReserve));
+      inner = "<p>" + text + "</p>";
+    }
+    if (inner.size() > kTruncatedBytes - kTruncationReserve) inner.resize(safeCut(inner, kTruncatedBytes - kTruncationReserve));
+    std::string closers = closingTags();
+    if (inner.size() + closers.size() + kEllipsis.size() > kTruncatedBytes) {
+      closers.resize(kTruncatedBytes - inner.size() - kEllipsis.size());
+    }
+    inner += closers;
+    inner += kEllipsis;
+    outcome = Outcome::Found;
+    return false;
+  }
+
+  bool appendInner(std::string_view text, bool isText = false) {
     if (inner.size() + text.size() > MAX_PREVIEW_BYTES) {
-      outcome = Outcome::TooLarge;
-      return false;
+      return truncatePreview(isText ? text : std::string_view{});
     }
     inner.append(text);
     return true;
   }
 
   // Appends CDATA text escaped for HTML; the escaped form counts toward
-  // the preview limit.
+  // the preview limit. On overflow keeps an escaped partial preview.
   bool appendEscapedInner(std::string_view text) {
     size_t escaped = text.size();
     for (const char c : text) {
       if (c == '&')
-        escaped += 4;  // &amp;
+        escaped += 4;
       else if (c == '<' || c == '>')
-        escaped += 3;  // &lt; / &gt;
+        escaped += 3;
     }
     if (inner.size() + escaped > MAX_PREVIEW_BYTES) {
-      outcome = Outcome::TooLarge;
-      return false;
+      if (checkpoint == 0) {
+        // Fill with escaped text up to the reserve, whole characters only.
+        const size_t budget = kTruncatedBytes - kTruncationReserve;
+        size_t i = 0;
+        while (i < text.size() && inner.size() < budget) {
+          const char* entity = text[i] == '&' ? "&amp;" : text[i] == '<' ? "&lt;" : text[i] == '>' ? "&gt;" : nullptr;
+          const size_t add = entity != nullptr ? std::string_view(entity).size() : 1;
+          if (inner.size() + add > budget) break;
+          if (entity != nullptr)
+            inner += entity;
+          else
+            inner += text[i];
+          i++;
+        }
+        // Back off to a word boundary without splitting UTF-8/entity.
+        const size_t cut = safeCut(inner, inner.size());
+        if (cut > inner.size() / 2) inner.resize(cut);
+      }
+      return truncatePreview({});
     }
     size_t start = 0;
     for (size_t i = 0; i < text.size(); i++) {
@@ -361,12 +471,12 @@ class PreviewSink final : public Print {
     const size_t lt = buf.find('<');
     if (lt == std::string::npos) {
       // Keep a tail: a '<' cannot hide in plain text, so all is inner text.
-      if (!appendInner(buf)) return true;
+      if (!appendInner(buf, true)) return true;
       consume(buf.size());
       return false;
     }
     if (lt > 0) {
-      if (!appendInner(std::string_view(buf).substr(0, lt))) return true;
+      if (!appendInner(std::string_view(buf).substr(0, lt), true)) return true;
       consume(lt);
       return true;
     }
@@ -376,7 +486,7 @@ class PreviewSink final : public Print {
     if (tagEnd == std::string_view::npos) {
       // Incomplete tag: it will count as inner HTML unless it is the
       // closing </aside>, which is short.
-      if (buf.size() > MAX_PREVIEW_BYTES - inner.size() + 16) outcome = Outcome::TooLarge;
+      if (buf.size() > MAX_PREVIEW_BYTES - inner.size() + 16) truncatePreview({});
       return false;
     }
     Tag tag;
@@ -391,12 +501,18 @@ class PreviewSink final : public Print {
         depth++;
       }
     }
+    Tag captured;
+    const bool isBlockClose = parseTag(buf, tagEnd, captured) && captured.closing &&
+                              (iequals(captured.name, "p") || iequals(captured.name, "li") ||
+                               iequals(captured.name, "div"));
     if (!appendInner(std::string_view(buf).substr(0, tagEnd + 1))) return true;
+    if (isBlockClose && inner.size() <= kTruncatedBytes - kTruncationReserve) checkpoint = inner.size();
     consume(tagEnd + 1);
     return true;
   }
 
   std::string anchor;
+  size_t checkpoint = 0;
   std::string buf;
   int depth = 1;
   bool skipping = false;

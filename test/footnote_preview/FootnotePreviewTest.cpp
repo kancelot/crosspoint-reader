@@ -71,10 +71,13 @@ TEST(FootnotePreview, PercentEncodedAnchor) {
   ASSERT_TRUE(extract("<aside epub:type=\"footnote\" id=\"a+b%zz\"><p>x</p></aside>", "#a+b%zz", out));
 }
 
-TEST(FootnotePreview, OversizeFallsBack) {
+TEST(FootnotePreview, OversizeTruncatedPreview) {
   const std::string chapter = "<aside epub:type=\"footnote\" id=\"big\"><p>" + std::string(20000, 'y') + "</p></aside>";
   FootnotePreview out;
-  EXPECT_FALSE(extract(chapter, "#big", out));
+  ASSERT_TRUE(extract(chapter, "#big", out));
+  EXPECT_LE(out.html.size(), 12288u);
+  EXPECT_NE(out.html.find("yyyy"), std::string::npos);
+  EXPECT_NE(out.html.find("\xe2\x80\xa6"), std::string::npos);
 }
 
 TEST(FootnotePreview, NonFootnoteFallsBack) {
@@ -167,8 +170,9 @@ TEST(FootnotePreview, CdataInsideNotePreservedEscaped) {
   // Escaped CDATA counts toward the preview limit.
   const std::string big =
       "<aside epub:type=\"footnote\" id=\"fn1\"><![CDATA[" + std::string(20000, 'x') + "]]></aside>";
-  EXPECT_FALSE(extract(big, "#fn1", out, 1024));
-  EXPECT_FALSE(extract(big, "#fn1", out, 3));
+  ASSERT_TRUE(extract(big, "#fn1", out, 1024));
+  EXPECT_LE(out.html.size(), 12288u);
+  ASSERT_TRUE(extract(big, "#fn1", out, 3));
   // CDATA before the note with a fake aside inside is skipped in search too.
   const std::string chapter2 =
       "<![CDATA[<aside epub:type=\"footnote\" id=\"fn1\"><p>fake</p></aside>]]>" + std::string(kNote);
@@ -219,9 +223,10 @@ TEST(FootnotePreview, CdataEscapedExactLimit) {
     ASSERT_TRUE(
         extract("<aside epub:type=\"footnote\" id=\"fn1\"><![CDATA[" + exact + "]]></aside>", "#fn1", out, chunk));
     EXPECT_EQ(out.html.size(), 16384u);
-    // One byte over the escaped limit falls back.
-    EXPECT_FALSE(
+    // One byte over the escaped limit truncates instead of falling back.
+    ASSERT_TRUE(
         extract("<aside epub:type=\"footnote\" id=\"fn1\"><![CDATA[" + exact + "e]]></aside>", "#fn1", out, chunk));
+    EXPECT_LE(out.html.size(), 12288u);
   }
 }
 
@@ -269,4 +274,58 @@ TEST(FootnotePreview, OpeningTagExactlyAtLimit) {
   EXPECT_NE(out.html.find("body"), std::string::npos);
   EXPECT_FALSE(extract(prefix + std::string(pad + 1, 'p') + suffix + "<p>body</p></aside>", "#fn1", out, 1024));
   EXPECT_FALSE(extract(prefix + std::string(pad + 1, 'p') + suffix + "<p>body</p></aside>", "#fn1", out, 7));
+}
+
+TEST(FootnotePreview, LongNoteTruncatedAtParagraph) {
+  std::string chapter = "<aside epub:type=\"footnote\" id=\"fn1\"><h3>Name</h3>";
+  for (int i = 0; i < 40; i++) chapter += "<p>Paragraph " + std::to_string(i) + " " + std::string(600, 'w') + "</p>";
+  chapter += "</aside>";
+  FootnotePreview out;
+  ASSERT_TRUE(extract(chapter, "#fn1", out, 1024));
+  EXPECT_EQ(out.title, "Name");
+  EXPECT_LE(out.html.size(), 12288u);
+  EXPECT_NE(out.html.find("Paragraph 0"), std::string::npos);
+  EXPECT_EQ(out.html.find("Paragraph 39"), std::string::npos);
+  EXPECT_NE(out.html.find("\xe2\x80\xa6"), std::string::npos);
+  // Ends at a paragraph boundary before the ellipsis paragraph.
+  EXPECT_NE(out.html.find("</p><p>\xe2\x80\xa6</p>"), std::string::npos);
+}
+
+TEST(FootnotePreview, SingleHugeParagraphPlainPreview) {
+  std::string chapter = "<aside epub:type=\"footnote\" id=\"fn1\"><p>";
+  for (int i = 0; i < 4000; i++) chapter += "word ";
+  chapter += "</p></aside>";
+  FootnotePreview out;
+  ASSERT_TRUE(extract(chapter, "#fn1", out, 1024));
+  EXPECT_LE(out.html.size(), 12288u);
+  EXPECT_NE(out.html.find("word word"), std::string::npos);
+  EXPECT_NE(out.html.find("\xe2\x80\xa6"), std::string::npos);
+  EXPECT_NE(out.html.find("</p>"), std::string::npos);
+}
+
+TEST(FootnotePreview, TruncationClosesNestedTags) {
+  std::string chapter = "<aside epub:type=\"footnote\" id=\"fn1\"><div><p>first</p><div><span>";
+  chapter += std::string(20000, 'z');
+  chapter += "</span></div></div></aside>";
+  FootnotePreview out;
+  ASSERT_TRUE(extract(chapter, "#fn1", out, 1024));
+  EXPECT_LE(out.html.size(), 12288u);
+  EXPECT_NE(out.html.find("first"), std::string::npos);
+  EXPECT_NE(out.html.find("</div>"), std::string::npos);
+  EXPECT_NE(out.html.find("\xe2\x80\xa6"), std::string::npos);
+}
+
+TEST(FootnotePreview, TruncationDoesNotSplitEntity) {
+  std::string chapter = "<aside epub:type=\"footnote\" id=\"fn1\"><p>";
+  for (int i = 0; i < 3000; i++) chapter += "a &amp; ";
+  chapter += "</p></aside>";
+  FootnotePreview out;
+  ASSERT_TRUE(extract(chapter, "#fn1", out, 1024));
+  EXPECT_LE(out.html.size(), 12288u);
+  // No partial entity at the cut: every & starts a complete &amp;.
+  size_t pos = 0;
+  while ((pos = out.html.find('&', pos)) != std::string::npos) {
+    EXPECT_EQ(out.html.compare(pos, 5, "&amp;"), 0);
+    pos += 5;
+  }
 }
