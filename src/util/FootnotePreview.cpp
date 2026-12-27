@@ -140,7 +140,7 @@ enum class Outcome { Searching, Capturing, Found, NotFootnote, TooLarge };
 // plus one incomplete tag. Stops the stream as soon as the outcome is known.
 class PreviewSink final : public Print {
  public:
-  explicit PreviewSink(std::string anchor) : anchor(std::move(anchor)) { inner.reserve(MAX_PREVIEW_BYTES); }
+  explicit PreviewSink(std::string anchor) : anchor(std::move(anchor)) {}
 
   size_t write(const uint8_t* buffer, size_t size) override {
     if (terminal()) return 0;
@@ -295,6 +295,9 @@ class PreviewSink final : public Print {
                             ((attributeValue(tag, "epub:type", type) && containsWord(type, "footnote")) ||
                              (attributeValue(tag, "role", role) && iequals(role, "doc-footnote")));
     outcome = isFootnote ? Outcome::Capturing : Outcome::NotFootnote;
+    // Reserve only once the target is a real footnote: ordinary fragment
+    // links must not pay a 16 KiB allocation.
+    if (isFootnote) inner.reserve(MAX_PREVIEW_BYTES);
   }
 
   static constexpr std::string_view kEllipsis = "<p>\xe2\x80\xa6</p>";
@@ -309,6 +312,7 @@ class PreviewSink final : public Print {
   // immediately. Returns false when nesting exceeds the stack: caller
   // must fall back rather than emit incomplete closers.
   bool closingTags(std::string& out) const {
+    out.clear();
     std::array<std::string_view, 32> stack;
     size_t depth = 0;
     size_t pos = 0;
@@ -335,7 +339,6 @@ class PreviewSink final : public Print {
       }
       pos = lt + tagEnd + 1;
     }
-    out.clear();
     for (size_t i = depth; i-- > 0;) {
       out += "</";
       out += stack[i];
@@ -413,15 +416,14 @@ class PreviewSink final : public Print {
               } else {
                 std::string text;
                 text.reserve(256);
-                bool inTag = false;
-                for (size_t i = innerStart; i < next && text.size() < 256; i++) {
-                  const char c = inner[i];
-                  if (c == '<')
-                    inTag = true;
-                  else if (c == '>')
-                    inTag = false;
-                  else if (!inTag)
-                    text += c;
+                for (size_t i = innerStart; i < next && text.size() < 256;) {
+                  if (inner[i] == '<') {
+                    const size_t end = findTagEnd(std::string_view(inner).substr(i, next - i));
+                    if (end == std::string_view::npos) break;
+                    i += end + 1;
+                    continue;
+                  }
+                  text += inner[i++];
                 }
                 text.resize(safeCut(text, 256));
                 element = "<" + name + ">" + text + "</" + name + ">";
@@ -448,16 +450,21 @@ class PreviewSink final : public Print {
     const bool hasHeading = firstHeading(headingStart, headingEnd, heading);
     std::string text;
     text.reserve(kTruncatedBytes);
-    bool inTag = false;
-    for (size_t i = 0; i < inner.size(); i++) {
-      if (hasHeading && i >= headingStart && i < headingEnd) continue;
-      const char c = inner[i];
-      if (c == '<')
-        inTag = true;
-      else if (c == '>')
-        inTag = false;
-      else if (!inTag && text.size() < kTruncatedBytes)
-        text += c;
+    for (size_t i = 0; i < inner.size();) {
+      if (hasHeading && i >= headingStart && i < headingEnd) {
+        i = headingEnd;
+        continue;
+      }
+      if (inner[i] == '<') {
+        // Quote-aware: '>' inside an attribute value (title="a>b") must
+        // not end the tag and leak attribute text into the body.
+        const size_t tagEnd = findTagEnd(std::string_view(inner).substr(i));
+        if (tagEnd == std::string_view::npos) break;
+        i += tagEnd + 1;
+        continue;
+      }
+      if (text.size() < kTruncatedBytes) text += inner[i];
+      i++;
     }
     const size_t overhead = heading.size() + 7;  // <p>...</p>
     text.resize(safeCut(text, budget > overhead ? budget - overhead : 0));
@@ -495,7 +502,7 @@ class PreviewSink final : public Print {
       // Nesting deeper than the fixed stack: plain-text preview instead
       // of incomplete closers.
       plainPreview(budget);
-      closingTags(closers);
+      if (!closingTags(closers)) closers.clear();  // plain preview nests at most heading+p
     }
     // Shrink inner (tag-safe) until closers + ellipsis fit; never cut a
     // closing tag itself. A few rounds suffice: each cut can only drop
@@ -507,13 +514,13 @@ class PreviewSink final : public Print {
       makeTagSafe(inner);
       if (!closingTags(closers)) {
         plainPreview(budget);
-        closingTags(closers);
+        if (!closingTags(closers)) closers.clear();  // plain preview nests at most heading+p
         break;
       }
     }
     if (inner.size() + closers.size() + kEllipsis.size() > kTruncatedBytes) {
       plainPreview(budget);
-      closingTags(closers);
+      if (!closingTags(closers)) closers.clear();  // plain preview nests at most heading+p
     }
     inner += closers;
     inner += kEllipsis;

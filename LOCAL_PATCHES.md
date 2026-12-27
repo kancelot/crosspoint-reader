@@ -19,7 +19,7 @@ New files (no upstream conflict expected): `src/util/FootnotePreview.{h,cpp}`,
 | `src/activities/reader/EpubReaderActivity.cpp` | footnote selector result: `openFootnoteOrJump(footnoteResult.href)` | card instead of jump |
 | `src/activities/reader/EpubReaderActivity.cpp` | `loop()` link tap: `openFootnoteOrJump(link->href)` | tap on link opens card. **Develop moved this block and calls `navigateToHref(tappedHref, true)` — change that call, or merge passes but tap still jumps** |
 | `src/activities/reader/EpubReaderActivity.h` | `void openFootnoteOrJump(const std::string& href);` | declaration |
-| `src/activities/reader/DictionaryDefinitionActivity.{h,cpp}` | ctor optional `footnoteHref`, members `footnoteHref`, `footnoteResultSent` | footnote mode of the card |
+| `src/activities/reader/DictionaryDefinitionActivity.{h,cpp}` | ctor optional `footnoteHref`, members `footnoteHref`, `footnoteResultSent`, `lockNextConfirmRelease` (inherited Confirm release guard) | footnote mode of the card |
 | `src/activities/reader/DictionaryDefinitionActivity.cpp` | `bodyArea()` bottom area adds button row when `footnoteHref` | reserve footer space |
 | `src/activities/reader/DictionaryDefinitionActivity.cpp` | `footnoteButtonRect()`, `openFootnote()` | Go to Passage button geometry (metrics-based) + result |
 | `src/activities/reader/DictionaryDefinitionActivity.cpp` | `loop()`: Confirm + button tap check **before** `detectTouchPageTurn` | button wins over page turn; `wasScreenTapped` non-consuming |
@@ -32,7 +32,10 @@ UI scaling; tap-zone grid / pinch priority vs link tap; `STR_GO_TO_PASSAGE`,
 `Epub::readItemContentsToStream(..., allowEarlyStop)` signature unchanged;
 stub names do not clash with common test stubs.
 
-## PR #1 — Czech hyphenation (`feat/czech-hyphenation-2.1.0`)
+## PR #1 — Czech hyphenation (`feat/czech-hyphenation-2.1.0`, separate branch)
+
+Not part of the `feat/footnote-popup` branch; listed here so both patches
+reapply together. Its hunks appear only after PR #1 merges.
 
 | File | Anchor | Purpose |
 |---|---|---|

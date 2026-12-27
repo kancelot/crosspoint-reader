@@ -430,3 +430,17 @@ TEST(FootnotePreview, DeepNestingTruncationFallsBackToPlainPreview) {
   EXPECT_NE(out.html.find("short"), std::string::npos);
   EXPECT_NE(out.html.find("\xe2\x80\xa6"), std::string::npos);
 }
+
+TEST(FootnotePreview, PlainPreviewQuoteAwareTagStrip) {
+  // '>' inside an attribute value must not end the tag in the plain-text
+  // branch, or attribute text leaks into the preview body.
+  std::string chapter = "<aside epub:type=\"footnote\" id=\"fn1\"><p>";
+  for (int i = 0; i < 1200; i++) chapter += "<span title=\"a>b\">word </span>";
+  chapter += "</p></aside>";
+  FootnotePreview out;
+  ASSERT_TRUE(extract(chapter, "#fn1", out, 1024));
+  EXPECT_NE(out.html.find("word"), std::string::npos);
+  EXPECT_EQ(out.html.find("a>b"), std::string::npos);
+  EXPECT_EQ(out.html.find("title"), std::string::npos);
+  EXPECT_LE(out.html.size(), 12288u);
+}

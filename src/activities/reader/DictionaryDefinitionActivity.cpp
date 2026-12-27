@@ -641,6 +641,14 @@ void DictionaryDefinitionActivity::loop() {
     startSelection(sx, sy);
     return;
   }
+  if (lockNextConfirmRelease && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    lockNextConfirmRelease = false;
+    return;
+  }
+  if (lockNextConfirmRelease && !mappedInput.isPressed(MappedInputManager::Button::Confirm)) {
+    // Release edge was missed; do not swallow the next legitimate release.
+    lockNextConfirmRelease = false;
+  }
   if (lookup && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
     startSelection();
     return;

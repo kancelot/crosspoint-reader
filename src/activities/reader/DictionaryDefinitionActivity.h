@@ -29,7 +29,11 @@ class DictionaryDefinitionActivity final : public Activity {
       : Activity("DictionaryDefinition", renderer, mappedInput),
         content{.headword = std::move(headword), .text = std::move(definition)},
         htmlDefinition(htmlDefinition),
-        footnoteHref(std::move(footnoteHref)) {}
+        footnoteHref(std::move(footnoteHref)),
+        // Opened while Confirm still held (long-press Footnotes action):
+        // its release must not trigger Go to Passage.
+        lockNextConfirmRelease(this->footnoteHref.has_value() &&
+                               mappedInput.isPressed(MappedInputManager::Button::Confirm)) {}
 
   bool enableLookup(Dictionary& dictionary, std::string&& query);
 
@@ -117,6 +121,7 @@ class DictionaryDefinitionActivity final : public Activity {
   // When set, the card is a footnote preview and offers open-in-book.
   const std::optional<std::string> footnoteHref;
   bool footnoteResultSent = false;
+  bool lockNextConfirmRelease = false;
   std::unique_ptr<LookupState> lookup;
   StrId message = StrId::STR_DICT_NOT_FOUND;
   unsigned long messageTime = 0;
