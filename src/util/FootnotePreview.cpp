@@ -149,7 +149,6 @@ class PreviewSink final : public Print {
   size_t write(uint8_t c) override { return write(&c, 1); }
 
   Outcome outcome = Outcome::Searching;
-  bool truncated = false;
   std::string inner;
   size_t bytesFed = 0;
 
@@ -349,37 +348,150 @@ class PreviewSink final : public Print {
     return cut;
   }
 
-  // Overflow: keep a preview instead of falling back to the jump.
-  // Roll back to the last complete block when there is one; otherwise
-  // fill with the incoming text (or plain text of what was captured).
-  bool truncatePreview(std::string_view incomingText) {
-    truncated = true;
-    if (checkpoint > 0) {
-      inner.resize(checkpoint);
-    } else if (!incomingText.empty()) {
-      const size_t budget = kTruncatedBytes - kTruncationReserve;
-      if (inner.size() < budget) {
-        inner.append(incomingText.substr(0, safeCut(incomingText, budget - inner.size())));
+  // A cut can land inside a tag (safeCut only knows word boundaries, and
+  // attribute values contain spaces). Erase a trailing partial tag: the
+  // first '<' whose tag has no closing '>' (quote-aware, so a '>' inside
+  // an attribute value does not count). Also drop a trailing partial
+  // entity left behind by the erase. Run after every cut/resize of inner,
+  // before closingTags().
+  static void makeTagSafe(std::string& html) {
+    size_t pos = 0;
+    while (pos < html.size()) {
+      const size_t lt = html.find('<', pos);
+      if (lt == std::string::npos) break;
+      const size_t tagEnd = findTagEnd(std::string_view(html).substr(lt));
+      if (tagEnd == std::string_view::npos) {
+        html.resize(lt);
+        break;
       }
+      pos = lt + tagEnd + 1;
+    }
+    const size_t gt = html.rfind('>');
+    const size_t amp = html.rfind('&');
+    if (amp != std::string::npos && (gt == std::string::npos || amp > gt) && html.find(';', amp) == std::string::npos) {
+      html.resize(amp);
+    }
+  }
+
+  // First complete h1-h4 element in inner: its range and markup. An
+  // oversize heading is replaced by a bounded synthesized one carrying
+  // its plain text, so headingText() still finds a title.
+  bool firstHeading(size_t& start, size_t& end, std::string& element) const {
+    size_t pos = 0;
+    while (pos < inner.size()) {
+      const size_t lt = inner.find('<', pos);
+      if (lt == std::string::npos) return false;
+      const size_t tagEnd = findTagEnd(std::string_view(inner).substr(lt));
+      if (tagEnd == std::string_view::npos) return false;
+      Tag tag;
+      if (parseTag(std::string_view(inner).substr(lt), tagEnd, tag) && !tag.closing && !tag.selfClosing &&
+          tag.name.size() == 2 && lower(tag.name[0]) == 'h' && tag.name[1] >= '1' && tag.name[1] <= '4') {
+        const std::string name(tag.name);
+        const size_t innerStart = lt + tagEnd + 1;
+        size_t scan = innerStart;
+        int depth = 1;
+        while (scan < inner.size()) {
+          const size_t next = inner.find('<', scan);
+          if (next == std::string::npos) return false;
+          const size_t nextEnd = findTagEnd(std::string_view(inner).substr(next));
+          if (nextEnd == std::string_view::npos) return false;
+          Tag innerTag;
+          if (parseTag(std::string_view(inner).substr(next), nextEnd, innerTag) && iequals(innerTag.name, name)) {
+            if (innerTag.closing && --depth == 0) {
+              start = lt;
+              end = next + nextEnd + 1;
+              if (end - start <= 1024) {
+                element = inner.substr(start, end - start);
+              } else {
+                std::string text;
+                text.reserve(256);
+                bool inTag = false;
+                for (size_t i = innerStart; i < next && text.size() < 256; i++) {
+                  const char c = inner[i];
+                  if (c == '<')
+                    inTag = true;
+                  else if (c == '>')
+                    inTag = false;
+                  else if (!inTag)
+                    text += c;
+                }
+                text.resize(safeCut(text, 256));
+                element = "<" + name + ">" + text + "</" + name + ">";
+              }
+              return true;
+            }
+            if (!innerTag.closing && !innerTag.selfClosing) depth++;
+          }
+          scan = next + nextEnd + 1;
+        }
+        return false;
+      }
+      pos = lt + tagEnd + 1;
+    }
+    return false;
+  }
+
+  // Overflow: keep a preview instead of falling back to the jump.
+  // Roll back to the last complete block; a very early checkpoint is
+  // filled from the following block up to the budget instead of showing
+  // only the first lines. Without any checkpoint, fall back to a
+  // plain-text preview of what was captured, heading preserved.
+  bool truncatePreview() {
+    const size_t budget = kTruncatedBytes - kTruncationReserve;
+    if (checkpoint >= budget / 4) {
+      inner.resize(checkpoint);
+      makeTagSafe(inner);
+    } else if (checkpoint > 0) {
+      const size_t cut = safeCut(inner, budget);
+      inner.resize(cut > checkpoint ? cut : checkpoint);
+      makeTagSafe(inner);
     } else {
       // Plain-text preview from captured HTML: strip tags, keep entities.
+      size_t headingStart = 0;
+      size_t headingEnd = 0;
+      std::string heading;
+      const bool hasHeading = firstHeading(headingStart, headingEnd, heading);
       std::string text;
+      text.reserve(kTruncatedBytes);
       bool inTag = false;
-      for (const char c : inner) {
+      for (size_t i = 0; i < inner.size(); i++) {
+        if (hasHeading && i >= headingStart && i < headingEnd) continue;
+        const char c = inner[i];
         if (c == '<')
           inTag = true;
         else if (c == '>')
           inTag = false;
-        else if (!inTag && text.size() < MAX_PREVIEW_BYTES)
+        else if (!inTag && text.size() < kTruncatedBytes)
           text += c;
       }
-      text.resize(safeCut(text, kTruncatedBytes - kTruncationReserve));
-      inner = "<p>" + text + "</p>";
+      const size_t overhead = heading.size() + 7;  // <p>...</p>
+      text.resize(safeCut(text, budget > overhead ? budget - overhead : 0));
+      inner.clear();
+      inner.append(heading);
+      inner.append("<p>");
+      inner.append(text);
+      inner.append("</p>");
+      makeTagSafe(inner);
     }
-    if (inner.size() > kTruncatedBytes - kTruncationReserve) inner.resize(safeCut(inner, kTruncatedBytes - kTruncationReserve));
+    if (inner.size() > budget) {
+      inner.resize(safeCut(inner, budget));
+      makeTagSafe(inner);
+    }
     std::string closers = closingTags();
-    if (inner.size() + closers.size() + kEllipsis.size() > kTruncatedBytes) {
-      closers.resize(kTruncatedBytes - inner.size() - kEllipsis.size());
+    // Shrink inner (tag-safe) until closers + ellipsis fit; never cut a
+    // closing tag itself. A few rounds suffice: each cut can only drop
+    // open elements, which shortens closers too.
+    for (int round = 0; round < 4 && inner.size() + closers.size() + kEllipsis.size() > kTruncatedBytes; round++) {
+      const size_t excess = inner.size() + closers.size() + kEllipsis.size() - kTruncatedBytes;
+      if (excess >= inner.size()) break;
+      inner.resize(safeCut(inner, inner.size() - excess));
+      makeTagSafe(inner);
+      closers = closingTags();
+    }
+    while (inner.size() + closers.size() + kEllipsis.size() > kTruncatedBytes) {
+      const size_t last = closers.rfind("</");
+      if (last == std::string::npos) break;
+      closers.resize(last);
     }
     inner += closers;
     inner += kEllipsis;
@@ -387,9 +499,9 @@ class PreviewSink final : public Print {
     return false;
   }
 
-  bool appendInner(std::string_view text, bool isText = false) {
+  bool appendInner(std::string_view text) {
     if (inner.size() + text.size() > MAX_PREVIEW_BYTES) {
-      return truncatePreview(isText ? text : std::string_view{});
+      return truncatePreview();
     }
     inner.append(text);
     return true;
@@ -423,8 +535,9 @@ class PreviewSink final : public Print {
         // Back off to a word boundary without splitting UTF-8/entity.
         const size_t cut = safeCut(inner, inner.size());
         if (cut > inner.size() / 2) inner.resize(cut);
+        makeTagSafe(inner);
       }
-      return truncatePreview({});
+      return truncatePreview();
     }
     size_t start = 0;
     for (size_t i = 0; i < text.size(); i++) {
@@ -471,12 +584,12 @@ class PreviewSink final : public Print {
     const size_t lt = buf.find('<');
     if (lt == std::string::npos) {
       // Keep a tail: a '<' cannot hide in plain text, so all is inner text.
-      if (!appendInner(buf, true)) return true;
+      if (!appendInner(buf)) return true;
       consume(buf.size());
       return false;
     }
     if (lt > 0) {
-      if (!appendInner(std::string_view(buf).substr(0, lt), true)) return true;
+      if (!appendInner(std::string_view(buf).substr(0, lt))) return true;
       consume(lt);
       return true;
     }
@@ -486,7 +599,7 @@ class PreviewSink final : public Print {
     if (tagEnd == std::string_view::npos) {
       // Incomplete tag: it will count as inner HTML unless it is the
       // closing </aside>, which is short.
-      if (buf.size() > MAX_PREVIEW_BYTES - inner.size() + 16) truncatePreview({});
+      if (buf.size() > MAX_PREVIEW_BYTES - inner.size() + 16) truncatePreview();
       return false;
     }
     Tag tag;
@@ -502,9 +615,9 @@ class PreviewSink final : public Print {
       }
     }
     Tag captured;
-    const bool isBlockClose = parseTag(buf, tagEnd, captured) && captured.closing &&
-                              (iequals(captured.name, "p") || iequals(captured.name, "li") ||
-                               iequals(captured.name, "div"));
+    const bool isBlockClose =
+        parseTag(buf, tagEnd, captured) && captured.closing &&
+        (iequals(captured.name, "p") || iequals(captured.name, "li") || iequals(captured.name, "div"));
     if (!appendInner(std::string_view(buf).substr(0, tagEnd + 1))) return true;
     if (isBlockClose && inner.size() <= kTruncatedBytes - kTruncationReserve) checkpoint = inner.size();
     consume(tagEnd + 1);

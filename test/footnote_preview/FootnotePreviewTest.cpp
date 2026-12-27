@@ -146,8 +146,8 @@ TEST(FootnotePreview, CommentInsideNoteDropped) {
 TEST(FootnotePreview, OversizeOpeningTagFallsBack) {
   // Opening tag over MAX_TAG_BYTES is skipped whole; the id inside it is
   // missed and extraction falls back to the normal jump.
-  const std::string chapter = "<aside epub:type=\"footnote\" data-pad=\"" + std::string(5000, 'p') +
-                              "\" id=\"fn1\"><p>body</p></aside>";
+  const std::string chapter =
+      "<aside epub:type=\"footnote\" data-pad=\"" + std::string(5000, 'p') + "\" id=\"fn1\"><p>body</p></aside>";
   FootnotePreview out;
   EXPECT_FALSE(extract(chapter, "#fn1", out, 1024));
   EXPECT_FALSE(extract(chapter, "#fn1", out, 7));
@@ -232,8 +232,8 @@ TEST(FootnotePreview, CdataEscapedExactLimit) {
 
 TEST(FootnotePreview, CdataHeadingTitleRoundtrip) {
   FootnotePreview out;
-  ASSERT_TRUE(extract(
-      "<aside epub:type=\"footnote\" id=\"fn1\"><h3><![CDATA[A < B & C]]></h3><p>body</p></aside>", "#fn1", out, 3));
+  ASSERT_TRUE(extract("<aside epub:type=\"footnote\" id=\"fn1\"><h3><![CDATA[A < B & C]]></h3><p>body</p></aside>",
+                      "#fn1", out, 3));
   EXPECT_EQ(out.title, "A < B & C");
   EXPECT_EQ(out.html.find("A &lt;"), std::string::npos);  // heading cut
   EXPECT_NE(out.html.find("body"), std::string::npos);
@@ -259,8 +259,8 @@ TEST(FootnotePreview, NestedHeadingSpanTitle) {
 
 TEST(FootnotePreview, BacklinkKept) {
   FootnotePreview out;
-  ASSERT_TRUE(extract("<aside epub:type=\"footnote\" id=\"fn1\"><p>body <a href=\"#ref1\">back</a></p></aside>",
-                      "#fn1", out));
+  ASSERT_TRUE(
+      extract("<aside epub:type=\"footnote\" id=\"fn1\"><p>body <a href=\"#ref1\">back</a></p></aside>", "#fn1", out));
   EXPECT_NE(out.html.find("href=\"#ref1\""), std::string::npos);
 }
 
@@ -327,5 +327,79 @@ TEST(FootnotePreview, TruncationDoesNotSplitEntity) {
   while ((pos = out.html.find('&', pos)) != std::string::npos) {
     EXPECT_EQ(out.html.compare(pos, 5, "&amp;"), 0);
     pos += 5;
+  }
+}
+
+TEST(FootnotePreview, TruncationDoesNotCutInsideTag) {
+  // One huge paragraph of inline spans: no block checkpoint, so the cut
+  // lands wherever the budget ends. It must not slice a <span ...> tag
+  // (its attribute contains a space safeCut could pick).
+  std::string chapter = "<aside epub:type=\"footnote\" id=\"fn1\"><p>";
+  for (int i = 0; i < 1200; i++) chapter += "<span class=\"a b\">word </span>";
+  chapter += "</p></aside>";
+  ASSERT_GT(chapter.size(), 20000u);
+  FootnotePreview out;
+  for (const size_t chunk : {1024, 7, 1}) {
+    ASSERT_TRUE(extract(chapter, "#fn1", out, chunk));
+    EXPECT_LE(out.html.size(), 12288u);
+    EXPECT_NE(out.html.find("word"), std::string::npos);
+    // Every '<' is closed by a later '>' with no unmatched '<' between.
+    size_t pos = 0;
+    while ((pos = out.html.find('<', pos)) != std::string::npos) {
+      const size_t gt = out.html.find('>', pos);
+      ASSERT_NE(gt, std::string::npos) << "unmatched < at " << pos << " chunk " << chunk;
+      const size_t nextLt = out.html.find('<', pos + 1);
+      EXPECT_TRUE(nextLt == std::string::npos || nextLt > gt) << "unmatched < at " << pos;
+      pos = gt + 1;
+    }
+    const std::string tail = "<p>\xe2\x80\xa6</p>";
+    ASSERT_GE(out.html.size(), tail.size());
+    EXPECT_EQ(out.html.compare(out.html.size() - tail.size(), tail.size(), tail), 0);
+  }
+}
+
+TEST(FootnotePreview, PlainPreviewPreservesHeading) {
+  // Overflow without a block checkpoint goes through the plain-text
+  // branch; the heading must survive so the card still gets a title,
+  // without duplicating it in the body.
+  std::string chapter = "<aside epub:type=\"footnote\" id=\"fn1\"><h3>Name</h3><p>";
+  for (int i = 0; i < 1200; i++) chapter += "<span class=\"a b\">word </span>";
+  chapter += "</p></aside>";
+  FootnotePreview out;
+  ASSERT_TRUE(extract(chapter, "#fn1", out, 1024));
+  EXPECT_EQ(out.title, "Name");
+  EXPECT_EQ(out.html.find("Name"), std::string::npos);
+  EXPECT_NE(out.html.find("word"), std::string::npos);
+  EXPECT_LE(out.html.size(), 12288u);
+}
+
+TEST(FootnotePreview, EarlyCheckpointFilledFromNextParagraph) {
+  // First block closes early, second is huge: preview fills from the
+  // second paragraph instead of showing only the first lines. This is
+  // the branch that cuts raw HTML, so it must never slice inside a
+  // <span class="a b"> tag; varying the first paragraph length moves
+  // the cut through every position inside that tag.
+  for (int pad = 0; pad <= 40; pad++) {
+    std::string chapter = "<aside epub:type=\"footnote\" id=\"fn1\"><p>short" + std::string(pad, 'x') + "</p><p>";
+    for (int i = 0; i < 1200; i++) chapter += "<span class=\"a b\">word </span>";
+    chapter += "</p></aside>";
+    FootnotePreview out;
+    for (const size_t chunk : {1024, 7, 1}) {
+      ASSERT_TRUE(extract(chapter, "#fn1", out, chunk)) << "pad " << pad << " chunk " << chunk;
+      EXPECT_LE(out.html.size(), 12288u);
+      EXPECT_GT(out.html.size(), 6000u);
+      EXPECT_NE(out.html.find("short"), std::string::npos);
+      EXPECT_NE(out.html.find("\xe2\x80\xa6"), std::string::npos);
+      // Every '<' is closed by a later '>' with no unmatched '<' between.
+      size_t pos = 0;
+      while ((pos = out.html.find('<', pos)) != std::string::npos) {
+        const size_t gt = out.html.find('>', pos);
+        ASSERT_NE(gt, std::string::npos) << "unmatched < at " << pos << " pad " << pad << " chunk " << chunk;
+        const size_t nextLt = out.html.find('<', pos + 1);
+        EXPECT_TRUE(nextLt == std::string::npos || nextLt > gt)
+            << "unmatched < at " << pos << " pad " << pad << " chunk " << chunk;
+        pos = gt + 1;
+      }
+    }
   }
 }
