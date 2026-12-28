@@ -21,7 +21,7 @@ New files (no upstream conflict expected): `src/util/FootnotePreview.{h,cpp}`,
 | `src/activities/reader/EpubReaderActivity.cpp` | `loop()` link tap: copy `PageLink` under `RenderLock`, call `openFootnoteOrJump` | tap on link opens popup. **Develop moved this block and calls `navigateToHref(tappedHref, true)` — change that call, or merge passes but tap still jumps** |
 | `src/activities/reader/EpubReaderActivity.h` | `openFootnoteOrJump(...)` | declaration |
 | `src/util/DictHtmlPages.cpp` | `buildDictionaryHtmlPages` heap checks use `HalMemory::getDefaultHeap()` | styled layout on PSRAM boards |
-| `lib/I18n/translations/czech.yaml` | `STR_GO_TO_PASSAGE` | popup button (string exists upstream) |
+| `lib/I18n/translations/{english,czech}.yaml` | new `STR_OPEN_IN_BOOK` | popup button |
 | `test/CMakeLists.txt` | `add_subdirectory(footnote_preview)` | host tests |
 
 Merge-time checks: popup hit boxes vs `wasScreenTapped` coordinate space under

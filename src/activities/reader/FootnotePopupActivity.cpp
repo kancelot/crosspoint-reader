@@ -86,7 +86,7 @@ void FootnotePopupActivity::layout() {
   }
   panel.height = height;
 
-  button.width = renderer.getTextWidth(UI_10_FONT_ID, tr(STR_GO_TO_PASSAGE)) + 2 * BUTTON_PADDING;
+  button.width = renderer.getTextWidth(UI_10_FONT_ID, tr(STR_OPEN_IN_BOOK)) + 2 * BUTTON_PADDING;
   button.height = footerHeight;
   button.x = panel.x + panel.width - BORDER - PADDING - button.width;
   button.y = panel.y + panel.height - BORDER - footerHeight;
@@ -204,7 +204,7 @@ void FootnotePopupActivity::drawPanel() {
     renderer.drawText(UI_10_FONT_ID, bodyX, textY, counter);
   }
   renderer.drawRoundedRect(button.x, button.y + 4, button.width, button.height - 8, 1, 6, true);
-  renderer.drawText(UI_10_FONT_ID, button.x + BUTTON_PADDING, textY, tr(STR_GO_TO_PASSAGE));
+  renderer.drawText(UI_10_FONT_ID, button.x + BUTTON_PADDING, textY, tr(STR_OPEN_IN_BOOK));
 }
 
 void FootnotePopupActivity::render(RenderLock&&) {
