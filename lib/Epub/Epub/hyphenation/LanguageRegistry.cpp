@@ -6,6 +6,7 @@
 #include <array>
 
 #include "HyphenationCommon.h"
+#include "generated/hyph-cs.trie.h"
 #include "generated/hyph-de.trie.h"
 #include "generated/hyph-en.trie.h"
 #include "generated/hyph-es.trie.h"
@@ -32,8 +33,9 @@ LanguageHyphenator ukrainianHyphenator(uk_patterns, isCyrillicLetter);
 LanguageHyphenator polishHyphenator(pl_patterns, isLatinLetter);
 LanguageHyphenator finnishHyphenator(fi_patterns, isLatinLetter);
 LanguageHyphenator portugueseHyphenator(pt_patterns, isLatinLetter);
+LanguageHyphenator czechHyphenator(cs_patterns, isLatinLetter);
 
-using EntryArray = std::array<LanguageEntry, 11>;
+using EntryArray = std::array<LanguageEntry, 12>;
 
 const EntryArray& entries() {
   static const EntryArray kEntries = {{{"english", "en", &englishHyphenator},
@@ -46,7 +48,8 @@ const EntryArray& entries() {
                                        {"swedish", "sv", &swedishHyphenator},
                                        {"ukrainian", "uk", &ukrainianHyphenator},
                                        {"finnish", "fi", &finnishHyphenator},
-                                       {"portuguese", "pt", &portugueseHyphenator}}};
+                                       {"portuguese", "pt", &portugueseHyphenator},
+                                       {"czech", "cs", &czechHyphenator}}};
   return kEntries;
 }
 
