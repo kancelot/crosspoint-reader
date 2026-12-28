@@ -217,6 +217,9 @@ class EpubReaderActivity final : public ReaderActivity {
   std::string moreRowValue(int row) const;
   void activateMoreRow(int row);
   void openFootnoteSelect(bool reopenMenuOnCancel);
+  // Shows a footnote entry in a popup next to the tapped link when the target is
+  // an <aside epub:type="footnote">; otherwise jumps to the target as before.
+  void openFootnoteOrJump(const std::string& href, const std::optional<PageLink>& tapped, bool framebufferHasPage);
   void openDictionaryWordSelect();
   // Selection to restore when returning from a dictionary lookup.
   ClipSelectionActivity::Selection pendingLookupSelection;
