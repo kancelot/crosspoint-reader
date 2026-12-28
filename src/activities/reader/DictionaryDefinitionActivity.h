@@ -6,7 +6,6 @@
 #include <array>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,8 +14,6 @@
 #include "util/ButtonNavigator.h"
 #include "util/Dictionary.h"
 
-struct Rect;
-
 // Paged viewer for one dictionary definition. HTML definitions are laid out
 // through the EPUB chapter parser into styled Pages; anything else (plain
 // text, or HTML too damaged to parse) is word-wrapped once on entry and each
@@ -24,16 +21,10 @@ struct Rect;
 class DictionaryDefinitionActivity final : public Activity {
  public:
   explicit DictionaryDefinitionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string headword,
-                                        std::string definition, bool htmlDefinition = false,
-                                        std::optional<std::string> footnoteHref = std::nullopt)
+                                        std::string definition, bool htmlDefinition = false)
       : Activity("DictionaryDefinition", renderer, mappedInput),
         content{.headword = std::move(headword), .text = std::move(definition)},
-        htmlDefinition(htmlDefinition),
-        footnoteHref(std::move(footnoteHref)),
-        // Opened while Confirm still held (long-press Footnotes action):
-        // its release must not trigger Go to Passage.
-        lockNextConfirmRelease(this->footnoteHref.has_value() &&
-                               mappedInput.isPressed(MappedInputManager::Button::Confirm)) {}
+        htmlDefinition(htmlDefinition) {}
 
   bool enableLookup(Dictionary& dictionary, std::string&& query);
 
@@ -112,16 +103,9 @@ class DictionaryDefinitionActivity final : public Activity {
   void navigateDefinition(bool back);
   bool restoreCurrentDefinition(bool styled);
   void showMessage(StrId message);
-  // Footer "Go to Passage" button rect, valid when footnoteHref is set.
-  Rect footnoteButtonRect() const;
-  void openFootnote();
 
   Definition content;
   const bool htmlDefinition;
-  // When set, the card is a footnote preview and offers open-in-book.
-  const std::optional<std::string> footnoteHref;
-  bool footnoteResultSent = false;
-  bool lockNextConfirmRelease = false;
   std::unique_ptr<LookupState> lookup;
   StrId message = StrId::STR_DICT_NOT_FOUND;
   unsigned long messageTime = 0;

@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <Epub/parsers/ChapterHtmlSlimParser.h>
+#include <HalMemory.h>
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -193,9 +194,11 @@ bool writeNormalizedXhtml(const std::string& html, HalFile& file) {
 
 bool buildDictionaryHtmlPages(GfxRenderer& renderer, const std::string& definition, const uint16_t viewportWidth,
                               const uint16_t viewportHeight, std::vector<std::unique_ptr<Page>>& pagesOut) {
-  if (ESP.getFreeHeap() < MIN_STYLED_FREE_HEAP || ESP.getMaxAllocHeap() < MIN_STYLED_MAX_ALLOC) {
-    LOG_ERR("DHTML", "Low heap for styled definition (%u free, %u max block)", ESP.getFreeHeap(),
-            ESP.getMaxAllocHeap());
+  // The default heap includes PSRAM; internal RAM alone would refuse layouts that fit.
+  const auto entryHeap = HalMemory::getDefaultHeap();
+  if (entryHeap.freeBytes < MIN_STYLED_FREE_HEAP || entryHeap.largestBlockBytes < MIN_STYLED_MAX_ALLOC) {
+    LOG_ERR("DHTML", "Low heap for styled definition (%u free, %u max block)",
+            static_cast<unsigned>(entryHeap.freeBytes), static_cast<unsigned>(entryHeap.largestBlockBytes));
     return false;
   }
 
@@ -232,6 +235,7 @@ bool buildDictionaryHtmlPages(GfxRenderer& renderer, const std::string& definiti
                                                               uint32_t) {
           if (limitReason) return;
           const size_t pageElements = page->elements.size();
+          const auto heap = HalMemory::getDefaultHeap();
           // Name the limit that fired. The three causes mean different things --
           // the count caps say the definition is genuinely too big to hold,
           // while the heap floor says only that this moment was a bad one -- and
@@ -240,13 +244,13 @@ bool buildDictionaryHtmlPages(GfxRenderer& renderer, const std::string& definiti
             limitReason = "page count";
           } else if (pageElements > MAX_STYLED_PAGE_ELEMENTS - retainedElements) {
             limitReason = "element count";
-          } else if (ESP.getFreeHeap() < MIN_STYLED_RETAIN_HEAP || ESP.getMaxAllocHeap() < MIN_STYLED_RETAIN_ALLOC) {
+          } else if (heap.freeBytes < MIN_STYLED_RETAIN_HEAP || heap.largestBlockBytes < MIN_STYLED_RETAIN_ALLOC) {
             limitReason = "free heap";
           }
           if (limitReason != nullptr) {
             LOG_ERR("DHTML", "Styled definition stopped on %s (pages=%u elements=%u free=%u contig=%u)", limitReason,
                     static_cast<unsigned>(pagesOut.size()), static_cast<unsigned>(retainedElements + pageElements),
-                    ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+                    static_cast<unsigned>(heap.freeBytes), static_cast<unsigned>(heap.largestBlockBytes));
             pagesOut.clear();
             parser->requestStop();
             return;

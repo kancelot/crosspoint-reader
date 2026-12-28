@@ -33,7 +33,6 @@
 #include "ClippingStore.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
-#include "DictionaryDefinitionActivity.h"
 #include "DictionaryWordSelectActivity.h"
 #include "EpubReaderBookmarksActivity.h"
 #include "EpubReaderChapterSelectionActivity.h"
@@ -41,6 +40,7 @@
 #include "EpubReaderFootnoteSelectActivity.h"
 #include "EpubReaderPercentSelectionActivity.h"
 #include "EpubReaderUtils.h"
+#include "FootnotePopupActivity.h"
 #include "KOReaderCredentialStore.h"
 #include "KOReaderSyncActivity.h"
 #include "MappedInputManager.h"
@@ -721,30 +721,79 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
   });
 }
 
-void EpubReaderActivity::openFootnoteOrJump(const std::string& href) {
+namespace {
+// The extractor cuts the heading into a plain-text title; the popup shows it as part of the note.
+std::string popupHtml(FootnotePreview&& preview) {
+  if (preview.title.empty()) return std::move(preview.html);
+  std::string out = "<h3>";
+  for (const char c : preview.title) {
+    if (c == '&') {
+      out += "&amp;";
+    } else if (c == '<') {
+      out += "&lt;";
+    } else if (c == '>') {
+      out += "&gt;";
+    } else {
+      out += c;
+    }
+  }
+  out += "</h3>";
+  out += preview.html;
+  return out;
+}
+}  // namespace
+
+void EpubReaderActivity::openFootnoteOrJump(const std::string& href, const std::optional<PageLink>& tapped,
+                                            const bool framebufferHasPage) {
   FootnotePreview preview;
-  if (epub && extractFootnotePreview(*epub, href, currentSpineIndex, preview)) {
-    auto card = makeUniqueNoThrow<DictionaryDefinitionActivity>(renderer, mappedInput, std::move(preview.title),
-                                                                std::move(preview.html), true, href);
-    if (card) {
-      startActivityForResult(std::move(card), [this](const ActivityResult& result) {
+  std::unique_ptr<Page> page;
+  {
+    RenderLock lock;
+    if (epub && section && extractFootnotePreview(*epub, href, currentSpineIndex, preview)) {
+      page = section->loadPage(section->currentPage);
+    }
+  }
+  if (page) {
+    FootnotePopupActivity::Anchor anchor;
+    if (tapped) {
+      anchor = {tapped->x + currentPageLinkMarginLeft, tapped->y + currentPageLinkMarginTop, tapped->width,
+                tapped->height};
+    }
+    auto popup = makeUniqueNoThrow<FootnotePopupActivity>(renderer, mappedInput, popupHtml(std::move(preview)), href,
+                                                          anchor, std::move(page), currentPageLinkMarginLeft,
+                                                          currentPageLinkMarginTop, framebufferHasPage);
+    if (popup) {
+      automaticPageTurnActive = false;
+      pendingManualTurn = 0;
+      startActivityForResult(std::move(popup), [this](const ActivityResult& result) {
         if (const auto* footnote = std::get_if<FootnoteResult>(&result.data)) {
           navigateToHref(footnote->href, true);
-        } else {
-          requestUpdate();
         }
+        requestUpdate();
       });
       return;
     }
-    LOG_ERR("ERA", "OOM: footnote card");
+    LOG_ERR("ERA", "OOM: footnote popup");
   }
   navigateToHref(href, true);
 }
 
 void EpubReaderActivity::openFootnoteSelect(const bool reopenMenuOnCancel) {
   if (!section || currentPageFootnotes.empty()) return;
+
+  // The first link on the page leading to `href`, to place the popup next to it.
+  const auto linkFor = [this](const char* href) -> std::optional<PageLink> {
+    RenderLock lock;
+    for (const auto& link : currentPageLinks) {
+      if (strcmp(link.href, href) == 0) return link;
+    }
+    return std::nullopt;
+  };
+
   if (currentPageFootnotes.size() == 1) {
-    openFootnoteOrJump(currentPageFootnotes[0].href);
+    // Coming from the reader menu, the framebuffer holds the menu, not the page.
+    const bool pageShown = !reopenMenuOnCancel && !pageBufferStale && overlay == Overlay::None;
+    openFootnoteOrJump(currentPageFootnotes[0].href, linkFor(currentPageFootnotes[0].href), pageShown);
     return;
   }
 
@@ -762,7 +811,7 @@ void EpubReaderActivity::openFootnoteSelect(const bool reopenMenuOnCancel) {
     LOG_ERR("ERA", "OOM: EpubReaderFootnoteSelectActivity");
     return;
   }
-  startActivityForResult(std::move(selector), [this, reopenMenuOnCancel](const ActivityResult& result) {
+  startActivityForResult(std::move(selector), [this, reopenMenuOnCancel, linkFor](const ActivityResult& result) {
     if (result.isCancelled) {
       if (reopenMenuOnCancel) {
         openReaderMenu();
@@ -772,8 +821,8 @@ void EpubReaderActivity::openFootnoteSelect(const bool reopenMenuOnCancel) {
       return;
     }
     const auto& footnoteResult = std::get<FootnoteResult>(result.data);
-    openFootnoteOrJump(footnoteResult.href);
     requestUpdate();
+    openFootnoteOrJump(footnoteResult.href, linkFor(footnoteResult.href.c_str()), false);
   });
 }
 
@@ -1049,11 +1098,16 @@ void EpubReaderActivity::loop() {
     int touchX = 0;
     int touchY = 0;
     if (mappedInput.wasScreenTapped(touchX, touchY)) {
-      const auto* link = EpubReaderUtils::linkAtPoint(currentPageLinks, touchX, touchY, currentPageLinkMarginLeft,
-                                                      currentPageLinkMarginTop);
-      if (link) {
-        openFootnoteOrJump(link->href);
+      std::optional<PageLink> tapped;
+      {
+        RenderLock lock;
+        const auto* link = EpubReaderUtils::linkAtPoint(currentPageLinks, touchX, touchY, currentPageLinkMarginLeft,
+                                                        currentPageLinkMarginTop);
+        if (link) tapped = *link;
+      }
+      if (tapped) {
         haptic_feedback::touchAction();
+        openFootnoteOrJump(tapped->href, tapped, !pageBufferStale && overlay == Overlay::None);
         return;
       }
     }

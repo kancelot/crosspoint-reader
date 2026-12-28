@@ -405,15 +405,15 @@ TEST(FootnotePreview, EarlyCheckpointFilledFromNextParagraph) {
   }
 }
 
-TEST(FootnotePreview, HeapGuardRejectsLowInternalHeap) {
+TEST(FootnotePreview, HeapGuardRejectsLowHeap) {
   FootnotePreview out;
-  const auto saved = HalMemory::internalHeap;
-  HalMemory::internalHeap.freeBytes = 32 * 1024;
+  const auto saved = HalMemory::defaultHeap;
+  HalMemory::defaultHeap.freeBytes = 32 * 1024;
   EXPECT_FALSE(extract(kNote, "#fn1", out));
-  HalMemory::internalHeap = saved;
-  HalMemory::internalHeap.largestBlockBytes = 16 * 1024;
+  HalMemory::defaultHeap = saved;
+  HalMemory::defaultHeap.largestBlockBytes = 16 * 1024;
   EXPECT_FALSE(extract(kNote, "#fn1", out));
-  HalMemory::internalHeap = saved;
+  HalMemory::defaultHeap = saved;
   EXPECT_TRUE(extract(kNote, "#fn1", out));
 }
 

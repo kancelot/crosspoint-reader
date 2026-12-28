@@ -9,28 +9,28 @@ that patch instead of reapplying it.
 ## PR #2 — footnote/X-Ray popup (`feat/footnote-popup`)
 
 New files (no upstream conflict expected): `src/util/FootnotePreview.{h,cpp}`,
-`test/footnote_preview/**` (incl. stubs `Epub.h`, `Print.h`, `Logging.h`, `HalMemory.h`).
+`src/activities/reader/FootnotePopupActivity.{h,cpp}`,
+`test/footnote_preview/**` (incl. stubs `Epub.h`, `Print.h`, `Logging.h`, `HalMemory.h`),
+`test/chapter_html_slim_parser/stubs/HalMemory.h`.
 
 | File | Function / anchor | Purpose |
 |---|---|---|
-| `src/activities/reader/EpubReaderActivity.cpp` | includes `DictionaryDefinitionActivity.h`, `util/FootnotePreview.h` | card + extractor access |
-| `src/activities/reader/EpubReaderActivity.cpp` | `openFootnoteOrJump(href)` before `openFootnoteSelect` | extract preview, open card, `FootnoteResult` → `navigateToHref(href, true)`; fallback jump |
-| `src/activities/reader/EpubReaderActivity.cpp` | single-footnote action: `openFootnoteOrJump(currentPageFootnotes[0].href)` | card instead of jump |
-| `src/activities/reader/EpubReaderActivity.cpp` | footnote selector result: `openFootnoteOrJump(footnoteResult.href)` | card instead of jump |
-| `src/activities/reader/EpubReaderActivity.cpp` | `loop()` link tap: `openFootnoteOrJump(link->href)` | tap on link opens card. **Develop moved this block and calls `navigateToHref(tappedHref, true)` — change that call, or merge passes but tap still jumps** |
-| `src/activities/reader/EpubReaderActivity.h` | `void openFootnoteOrJump(const std::string& href);` | declaration |
-| `src/activities/reader/DictionaryDefinitionActivity.{h,cpp}` | ctor optional `footnoteHref`, members `footnoteHref`, `footnoteResultSent`, `lockNextConfirmRelease` (inherited Confirm release guard) | footnote mode of the card |
-| `src/activities/reader/DictionaryDefinitionActivity.cpp` | `bodyArea()` bottom area adds button row when `footnoteHref` | reserve footer space |
-| `src/activities/reader/DictionaryDefinitionActivity.cpp` | `footnoteButtonRect()`, `openFootnote()` | Go to Passage button geometry (metrics-based) + result |
-| `src/activities/reader/DictionaryDefinitionActivity.cpp` | `loop()`: Confirm + button tap check **before** `detectTouchPageTurn` | button wins over page turn; `wasScreenTapped` non-consuming |
-| `src/activities/reader/DictionaryDefinitionActivity.cpp` | `render()`: button draw, `STR_GO_TO_PASSAGE`, `STR_OPEN` hint | button UI |
+| `src/activities/reader/EpubReaderActivity.cpp` | includes `FootnotePopupActivity.h`, `util/FootnotePreview.h` | popup + extractor access |
+| `src/activities/reader/EpubReaderActivity.cpp` | `popupHtml()`, `openFootnoteOrJump(href, tapped, framebufferHasPage)` before `openFootnoteSelect` | extract preview, open popup next to the link, `FootnoteResult` → `navigateToHref(href, true)`; fallback jump |
+| `src/activities/reader/EpubReaderActivity.cpp` | `openFootnoteSelect()`: `linkFor` lambda, single-footnote and selector-result calls | popup instead of jump, anchored to the page link |
+| `src/activities/reader/EpubReaderActivity.cpp` | `loop()` link tap: copy `PageLink` under `RenderLock`, call `openFootnoteOrJump` | tap on link opens popup. **Develop moved this block and calls `navigateToHref(tappedHref, true)` — change that call, or merge passes but tap still jumps** |
+| `src/activities/reader/EpubReaderActivity.h` | `openFootnoteOrJump(...)` | declaration |
+| `src/util/DictHtmlPages.cpp` | `buildDictionaryHtmlPages` heap checks use `HalMemory::getDefaultHeap()` | styled layout on PSRAM boards |
+| `lib/I18n/translations/czech.yaml` | `STR_GO_TO_PASSAGE` | popup button (string exists upstream) |
 | `test/CMakeLists.txt` | `add_subdirectory(footnote_preview)` | host tests |
 
-Merge-time checks: button rect vs `wasScreenTapped` coordinate space under
-UI scaling; tap-zone grid / pinch priority vs link tap; `STR_GO_TO_PASSAGE`,
-`FootnoteResult`, `startActivityForResult`, `makeUniqueNoThrow` still exist;
+Merge-time checks: popup hit boxes vs `wasScreenTapped` coordinate space under
+UI scaling (2.1.0 has none; with it, the page snapshot needs
+`GfxRenderer::PhysicalScope`); if upstream adds `Activity::wantsGrayFrame`
+or reading guidelines, the popup background must honour them;
 `Epub::readItemContentsToStream(..., allowEarlyStop)` signature unchanged;
-stub names do not clash with common test stubs.
+stub names do not clash with common test stubs. `SECTION_FILE_VERSION` must
+differ from every upstream value in use (PR #1 set 81; develop is higher).
 
 ## PR #1 — Czech hyphenation (`feat/czech-hyphenation-2.1.0`, separate branch)
 
@@ -55,8 +55,7 @@ No `platformio.ini` change in either patch.
 grep -n "openFootnoteOrJump" src/activities/reader/EpubReaderActivity.cpp
 # expect: definition + 3 call sites (single footnote, selector, loop link tap)
 ! grep -n "navigateToHref(tappedHref" src/activities/reader/EpubReaderActivity.cpp
-grep -n "footnoteButtonRect\|detectTouchPageTurn" src/activities/reader/DictionaryDefinitionActivity.cpp
-# expect: button tap check line number < detectTouchPageTurn line number in loop()
+grep -n "FootnotePopupActivity" src/activities/reader/EpubReaderActivity.cpp
 grep -rn '"cs"' lib/Epub/Epub/hyphenation/LanguageRegistry.cpp
 grep -n "add_subdirectory(footnote_preview)" test/CMakeLists.txt
 ```

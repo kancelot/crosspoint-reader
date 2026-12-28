@@ -18,16 +18,15 @@
 
 namespace {
 
-// DictionaryDefinitionActivity styled-HTML limit; counts inner HTML only.
+// Styled-HTML layout limit (buildDictionaryHtmlPages); counts inner HTML only.
 constexpr size_t MAX_PREVIEW_BYTES = 16 * 1024;
 // A single tag kept while searching for the anchor. Longer tags are skipped
 // (bounded memory); a footnote opening tag is far below this.
 constexpr size_t MAX_TAG_BYTES = 4 * 1024;
-// Heap guard on internal heap (combined free hides internal pressure on
-// PSRAM boards): with -fno-exceptions an allocation failure aborts instead
-// of falling back, so refuse extraction when internal heap is critically
-// low. Thresholds provisional until device measurement. Peak use is
-// ~16 KiB inner + one tag buffer plus card layout headroom.
+// Heap guard on the default heap (includes PSRAM; internal RAM alone would
+// refuse popups that fit): with -fno-exceptions an allocation failure aborts
+// instead of falling back, so refuse extraction when the heap is critically
+// low. Peak use is ~16 KiB inner + one tag buffer plus layout headroom.
 constexpr size_t MIN_MAX_ALLOC_HEAP = 48 * 1024;
 constexpr size_t MIN_FREE_HEAP = 64 * 1024;
 
@@ -834,11 +833,11 @@ bool extractFootnotePreview(const Epub& epub, const std::string& href, const int
                             FootnotePreview& out) {
   const size_t hashPos = href.find('#');
   if (hashPos == std::string::npos || hashPos + 1 >= href.size()) return false;
-  const auto heap = HalMemory::getInternalHeap();
-  LOG_DBG("FNPR", "Footnote preview internal heap: free %u, largest block %u", static_cast<unsigned>(heap.freeBytes),
+  const auto heap = HalMemory::getDefaultHeap();
+  LOG_DBG("FNPR", "Footnote preview heap: free %u, largest block %u", static_cast<unsigned>(heap.freeBytes),
           static_cast<unsigned>(heap.largestBlockBytes));
   if (heap.largestBlockBytes < MIN_MAX_ALLOC_HEAP || heap.freeBytes < MIN_FREE_HEAP) {
-    LOG_INF("FNPR", "Heap too low for footnote preview (internal free %u, largest block %u), falling back to jump",
+    LOG_INF("FNPR", "Heap too low for footnote preview (free %u, largest block %u), falling back to jump",
             static_cast<unsigned>(heap.freeBytes), static_cast<unsigned>(heap.largestBlockBytes));
     return false;
   }

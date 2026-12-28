@@ -9,6 +9,6 @@ class HalMemory {
     size_t minFreeBytes;
     size_t largestBlockBytes;
   };
-  static inline HeapStats internalHeap{512 * 1024, 512 * 1024, 512 * 1024, 256 * 1024};
-  static HeapStats getInternalHeap() { return internalHeap; }
+  static inline HeapStats defaultHeap{512 * 1024, 512 * 1024, 512 * 1024, 256 * 1024};
+  static HeapStats getDefaultHeap() { return defaultHeap; }
 };
