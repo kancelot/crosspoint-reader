@@ -91,6 +91,10 @@ if (parsedSize != fileSize) {
 
 ## `section.bin`
 
+### Version 81
+
+Binary layout unchanged from Version 80. Invalidates cached line breaks so Czech books re-paginate with hyphenation.
+
 ### Version 79
 
 Binary layout unchanged from Version 77. Invalidates cached line breaks where closing punctuation followed an explicit hyphen or em dash so those sections re-paginate with the punctuation kept attached.
